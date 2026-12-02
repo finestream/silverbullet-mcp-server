@@ -63,6 +63,21 @@ jobs:
         if: always()
         run: docker compose -f test/compose.yaml down -v
 
+  test:
+    # The required check `test` (ruleset "main (agents)"): every job it needs
+    # passed. pipeline.yml reads the conclusion of this whole workflow.
+    if: always()
+    needs: [check, check-2]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+
   image:
     # A pull request builds the image without pushing it, so the steps of this
     # job are tested before a release; only a tag logs in and pushes.
