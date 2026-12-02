@@ -173,6 +173,25 @@ node test/instance.ts down                            # remove the instance
 
 Details, another SilverBullet release and a run without Docker: [test/README.md](test/README.md).
 
+## Development
+
+The `test` check runs these on Node 24 with Docker Compose (the first job also runs the build and the SilverBullet 2.12 job runs the integration steps on that release, see `.github/workflows/ci.yml`):
+
+```sh
+npm ci
+npm run lint
+node scripts/build-library.ts --check                 # the committed library is what library/src/ builds
+npm run test:unit
+docker compose -f test/compose.yaml up -d --wait
+node test/bootstrap.ts
+npm run test:integration
+npm run test:library
+SB_BROWSER=0 node test/run.ts access parser cost api transclusion redaction rows directives
+docker compose -f test/compose.yaml down -v
+```
+
+For the SilverBullet 2.12 job, set `SB_IMAGE=ghcr.io/silverbulletmd/silverbullet:2.12.1` and run only the steps from `docker compose … up` on.
+
 ## Licence
 
 [MIT](LICENSE).
