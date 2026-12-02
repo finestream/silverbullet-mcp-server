@@ -51,7 +51,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: npm
 
       # Without install scripts: a dependency's script would run in a job that
       # can request an OIDC token.
