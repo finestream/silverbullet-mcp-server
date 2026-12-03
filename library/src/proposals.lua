@@ -748,22 +748,25 @@ function proposals.close(name, group, outcome)
 	local copy = proposals.workingCopy(name)
 	if copy and proposals.exists(copy) then pcall(space.deletePage, copy) end
 	clientStore.delete(proposals.copyKey(name))
+	local deleteErr = nil
 	if proposals.config().deleteClosed then
 		-- the page may have been rewritten since it was read (a rename
 		-- rewrites the links in it, another apply may write it), which can
 		-- make the deletion fail: try again, and when it still fails keep
 		-- the page with the outcome in its frontmatter instead
 		for _ = 1, 3 do
-			pcall(space.deletePage, name)
+			local ok, err = pcall(space.deletePage, name)
 			if not proposals.exists(name) then break end
+			deleteErr = ok and "the page is still there" or tostring(err)
 		end
 	end
 	-- the revision the page is left at: nil when it is gone
 	local revision = nil
 	if proposals.exists(name) then
+		if deleteErr then print("proposals: " .. name .. " could not be deleted, marking it " .. outcome .. ": " .. deleteErr) end
 		local marked, text = pcall(proposals.setOutcome, name, outcome)
 		if not marked then
-			print("proposals: " .. name .. " could not be deleted or marked " .. outcome .. ": " .. tostring(text))
+			print("proposals: " .. name .. " could not be marked " .. outcome .. ": " .. tostring(text))
 			local read, current = pcall(space.readPage, name)
 			text = read and current or nil
 		end
@@ -781,6 +784,20 @@ function proposals.close(name, group, outcome)
 		for _, member in ipairs(batch.names) do members[member] = true end
 		batch.closed[name] = outcome
 		clientStore.set(key, { members = members, closed = batch.closed })
+	end
+end
+
+-----------------------------------------------------------------------
+-- proposals.closeApplied(name, group)
+--
+-- Closes a proposal whose change is made (proposals.apply, accept). A
+-- failure to close it is printed, not raised: the change is made, so
+-- the action is not reported as failed.
+-----------------------------------------------------------------------
+function proposals.closeApplied(name, group)
+	local ok, err = pcall(proposals.close, name, group, "applied")
+	if not ok then
+		print("proposals: the change of " .. name .. " was made, but closing it failed: " .. tostring(err))
 	end
 end
 
@@ -897,12 +914,7 @@ function proposals.apply(name, options)
 		local ok, why = proposals.rename(proposal.target, proposal.to)
 		if not ok then return false, why end
 	end
-	-- the change is made: a failure to close the proposal is not reported
-	-- as a failed apply
-	local closed, closeErr = pcall(proposals.close, name, proposal.group, "applied")
-	if not closed then
-		print("proposals: the change of " .. name .. " was made, but closing it failed: " .. tostring(closeErr))
-	end
+	proposals.closeApplied(name, proposal.group)
 	return true, proposal
 end
 
@@ -1040,9 +1052,6 @@ function proposals.accept(name, text, unchecked, expect)
 		return false, proposal.target .. " changed after the working copy was made: revert to the proposal and edit again"
 	end
 	space.writePage(proposal.target, text)
-	local closed, closeErr = pcall(proposals.close, name, proposal.group, "applied")
-	if not closed then
-		print("proposals: the change of " .. name .. " was made, but closing it failed: " .. tostring(closeErr))
-	end
+	proposals.closeApplied(name, proposal.group)
 	return true, proposal
 end
