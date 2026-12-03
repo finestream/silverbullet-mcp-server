@@ -735,7 +735,9 @@ end
 -- Closes a proposal as "applied" or "rejected": deletes its working
 -- copy, remembers it in its batch, and deletes the proposal page, or,
 -- with deleteClosed = false, keeps it with the outcome in its
--- frontmatter.
+-- frontmatter. A page that cannot be deleted is kept with the outcome
+-- in its frontmatter as well; one that can be neither deleted nor
+-- marked is still remembered as closed in this client.
 -----------------------------------------------------------------------
 function proposals.close(name, group, outcome)
 	if not proposals.inFolder(name) then error("not a page in the proposal folder: " .. tostring(name)) end
@@ -744,26 +746,31 @@ function proposals.close(name, group, outcome)
 	-- so it leaves the page first, which saves the buffer
 	if editor.getCurrentPage() == name then proposals.open(proposals.config().afterLast) end
 	local copy = proposals.workingCopy(name)
-	if copy and proposals.exists(copy) then space.deletePage(copy) end
+	if copy and proposals.exists(copy) then pcall(space.deletePage, copy) end
 	clientStore.delete(proposals.copyKey(name))
-	local revision = nil
-	local deleted = false
 	if proposals.config().deleteClosed then
 		-- the page may have been rewritten since it was read (a rename
 		-- rewrites the links in it, another apply may write it), which can
 		-- make the deletion fail: try again, and when it still fails keep
-		-- the page marked as applied instead of leaving it open
+		-- the page with the outcome in its frontmatter instead
 		for _ = 1, 3 do
 			pcall(space.deletePage, name)
-			if not proposals.exists(name) then
-				deleted = true
-				break
-			end
+			if not proposals.exists(name) then break end
 		end
 	end
-	if not deleted then
-		revision = proposals.revisionOf(proposals.setOutcome(name, outcome))
+	-- the revision the page is left at: nil when it is gone
+	local revision = nil
+	if proposals.exists(name) then
+		local marked, text = pcall(proposals.setOutcome, name, outcome)
+		if not marked then
+			print("proposals: " .. name .. " could not be deleted or marked " .. outcome .. ": " .. tostring(text))
+			local read, current = pcall(space.readPage, name)
+			text = read and current or nil
+		end
+		if text then revision = proposals.revisionOf(text) end
 	end
+	-- remembered also when the page could not be marked, so this client
+	-- does not offer it again while it stays as it is
 	proposals.closed[name] = { outcome = outcome, group = group, revision = revision }
 	local key = proposals.batchKey(group)
 	local batch = proposals.batch(name, group)
