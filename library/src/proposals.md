@@ -37,7 +37,7 @@ config.set {
 }
 ```
 
-* `deleteClosed = false` keeps a closed proposal page, with `outcome: applied` or `outcome: rejected` in its frontmatter; it is no longer listed.
+* `deleteClosed = false` keeps a closed proposal page, with `outcome: applied` or `outcome: rejected` in its frontmatter; it is no longer listed. With `deleteClosed = true`, a page that cannot be deleted is kept the same way.
 * `proposalPrefix` is the folder the server is configured to write proposals to. Only pages in it that carry the tag `change-proposal` are proposals: nothing else is listed, applied or rejected.
 * `workingCopyPrefix` is a folder you may write to and the agents may not. The working copy of a proposal is the page with the proposal's name under it; the bar is shown above the pages of this folder and nowhere else.
 * Neither folder may be empty, and neither may lie inside the other; otherwise the library refuses to work and says why.

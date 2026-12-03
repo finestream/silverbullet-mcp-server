@@ -5,7 +5,7 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { REVISION } from "../../src/proposal-cases.ts";
-import { clean, click, configure, currentPage, documentState, forget, freshRuntime, indexed, listed, lua, open, removePage, revisionOf, shown, until, writePage, writeProposal } from "./lib.ts";
+import { clean, click, configure, currentPage, documentState, forget, freshRuntime, indexed, listed, lua, open, readPage, removePage, revisionOf, shown, until, writePage, writeProposal } from "./lib.ts";
 import { formatProposal } from "../../src/proposal.ts";
 
 test.before(async () => {
@@ -13,6 +13,7 @@ test.before(async () => {
 });
 
 beforeEach(async () => {
+  await restore();
   await clean();
   await configure({ afterLast: "T/Done" });
 });
@@ -42,6 +43,46 @@ test("correctness: a proposal written under the name of a closed one is a new, o
   await open("review:P/again", ".proposals-header");
   await click(".proposals-header", "Apply");
   await page("T/Done");
+});
+
+/** Makes the client refuse to delete (and, with `write`, to write) the page `name`, until restore(). */
+const refuse = (name: string, write = false) => lua(`proposals.realDelete = proposals.realDelete or space.deletePage
+proposals.realWrite = proposals.realWrite or space.writePage
+space.deletePage = function(p) if p == ${JSON.stringify(name)} then error("refused") end return proposals.realDelete(p) end
+${write ? `space.writePage = function(p, t) if p == ${JSON.stringify(name)} then error("refused") end return proposals.realWrite(p, t) end` : ""}
+return true`);
+const restore = () => lua(`space.deletePage = proposals.realDelete or space.deletePage
+space.writePage = proposals.realWrite or space.writePage
+return true`);
+
+test("correctness: an applied proposal whose page cannot be deleted is kept as applied, and the apply succeeds", async () => {
+  await deletes(undefined, ["P/stuck"]);
+  try {
+    await refuse("P/stuck");
+    assert.equal(await lua(`return (proposals.apply("P/stuck", {unbound = true}))`), true);
+  } finally {
+    await restore();
+  }
+  assert.equal(await readPage("T/stuck"), null, "the change is made");
+  assert.match((await readPage("P/stuck")) ?? "", /\noutcome: applied\n/, "the page is kept, marked applied");
+  assert.equal(await lua(`return proposals.read("P/stuck").outcome`), "applied");
+  assert.ok(!(await names()).includes("P/stuck"), "it is no longer listed");
+});
+
+test("correctness: an applied proposal whose page can be neither deleted nor marked is closed in this client", async () => {
+  await deletes(undefined, ["P/stuck"]);
+  try {
+    await refuse("P/stuck", true);
+    assert.equal(await lua(`return (proposals.apply("P/stuck", {unbound = true}))`), true);
+  } finally {
+    await restore();
+  }
+  assert.equal(await readPage("T/stuck"), null, "the change is made");
+  const kept = await readPage("P/stuck");
+  assert.ok(kept !== null, "the page is kept");
+  assert.doesNotMatch(kept, /\noutcome:/, "the page is as it was");
+  assert.equal(await lua(`return proposals.read("P/stuck").outcome`), "applied");
+  assert.ok(!(await names()).includes("P/stuck"), "it is not listed in this client");
 });
 
 test("correctness: a batch finished in another browser is forgotten; the next batch of the group counts from 1", async () => {
