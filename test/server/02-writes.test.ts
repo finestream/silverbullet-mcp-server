@@ -5,7 +5,7 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startServer, connect, BEARERS, DEFAULT_ACCESS_LIST, unique, type RunningServer, type McpClient } from "./harness.ts";
-import { sb, T } from "../lib/env.ts";
+import { sb, T, V3, ONLY_3 } from "../lib/env.ts";
 import { SHIPPED_ALLOWLIST } from "../../src/filter/allowlist.ts";
 
 let server: RunningServer;
@@ -42,7 +42,7 @@ const REFUSED: Array<[string, string, RegExp]> = [
   ["a dynamic call", '${_G["sp".."ace"].readPage("CONFIG")}\n', /dynamic-call/],
   ["a tag that is not a literal", "${query[[from index.tag(x) select name]]}\n", /tag-not-literal/],
   ["the space-lua tag", '${query[[from s = index.tag "space-lua" select s.ref]]}\n', /script-tag: index.tag "space-lua"/],
-  ["a directive that does not parse", "${x = 1}\n", /parse-error/],
+  ["a directive that does not parse", "${1 +}\n", /parse-error/],
   ["a baked section with code (re-evaluated by a person's command)", '<!--#lua space.readPage("CONFIG") -->\n| a |\n<!--/lua-->\n', /line 1, denied-name: space.readPage/],
   ["a query without a named row", '${query[[from index.tag "page" where status == "x" select name]]}\n', /unnamed-query/],
 ];
@@ -55,6 +55,28 @@ test("write filter: each rule refuses the write, naming the rule and the line; n
     assert.match(r.text, /^Refused by the write filter: the page would hold code \(/, what);
     assert.match(r.text, expected, what);
     assert.equal((await sb.read(T.alice, "alpha", `${name}.md`)).status, 404, `${what}: nothing was written`);
+  }
+});
+
+test("write filter: page variables: on SilverBullet 3 one with a new name and a value that is data is accepted; on 2 none; a name a library of the space defines is refused", async () => {
+  const name = track(unique("Projects/Variables"));
+  const r = await alice.call("create-note", { filename: name, content: "# Variables\n\n${local total = 40 + 2}\n\nTotal: ${total}\n" });
+  if (V3) assert.equal(r.isError, false, r.text);
+  else {
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /^Refused by the write filter: the page would hold code \(line 3, page-variable: total: SilverBullet 2 has no page variables/);
+  }
+  for (const [content, why] of [
+    ["${local string = 1}\n", /page-variable: string: the name is a global of the release/],
+    // Library/Mine of the seed defines mylib_fn; the scan read it.
+    ["${mylib_fn = 1}\n", /page-variable: mylib_fn: the name is defined by a library of the space/],
+    ["${local v = 1}\n\n${v()}\n", /page-variable: the page variable v is called/],
+  ] as const) {
+    const bad = unique("Projects/Variables");
+    const refused = await alice.call("create-note", { filename: bad, content });
+    assert.equal(refused.isError, true, refused.text);
+    assert.match(refused.text, V3 ? why : /SilverBullet 2 has no page variables/, content);
+    assert.equal((await sb.read(T.alice, "alpha", `${bad}.md`)).status, 404);
   }
 });
 
@@ -71,8 +93,6 @@ test("write filter: a clean page with queries, templates and a footer is accepte
     "${template.each(query[[from p = index.tag \"page\" where string.startsWith(p.name, \"Projects/\") order by p.name limit 3]], templates.pageItem)}",
     "${query[[from q = index.tag \"page\" where q.status == \"active\" select q.name]]}",
     "",
-    "A `${space.readPage(\"CONFIG\")}` in a code span is text.",
-    "",
     "${templates.pageItem(_CTX.currentPage)}",
     "",
   ].join("\n");
@@ -81,6 +101,47 @@ test("write filter: a clean page with queries, templates and a footer is accepte
   assert.match(r.data!.revision, /^sha256:[0-9a-f]+$/, "a revision comes without the quotation marks of the ETag");
   const back = await alice.call("read-note", { filename: name });
   assert.equal(back.data!.content, content);
+});
+
+test("write filter: an expression in code with a call off the allowlist is refused", async () => {
+  const span = await alice.call("create-note", { filename: track(unique("Projects/Span")), content: "A code span: `${tostring(1)}`\n" });
+  assert.equal(span.isError, true, span.text);
+  assert.match(span.text, /^Refused by the write filter: the page would hold code \(line 1, code: an expression in code may run something\)\. Nothing was written\. .*only text the filter can check completely/);
+});
+
+test("write filter: on a page with none of the exotic constructs, code that only the page shows is code", { skip: ONLY_3 }, async () => {
+  const content = "# Snippets\n\nIntro.\n\nA code span: `${tostring(1)}`\n\n```lua\nprint(${tostring(2)})\n```\n";
+  const r = await alice.call("create-note", { filename: track(unique("Projects/Snippets")), content });
+  assert.equal(r.isError, false, r.text);
+  // In a list item the index holds the text: still judged.
+  const item = await alice.call("create-note", { filename: track(unique("Projects/Item")), content: "Intro.\n\n* `${tostring(1)}`\n" });
+  assert.equal(item.isError, true, item.text);
+});
+
+test("write filter: refuses an exotic construct in agent writes, naming it", { skip: ONLY_3 }, async () => {
+  const r = await alice.call("create-note", { filename: track(unique("Projects/Exotic")), content: "Intro.\n\n![[Projects/Other@12]]\n" });
+  assert.equal(r.isError, true, r.text);
+  assert.match(r.text, /^Refused by the write filter: the page would hold what agents may not write.*partial-transclusion.*Nothing was written\./);
+});
+
+test("write filter: agents may not write a `$` in a data block with its own tag, in a page name or a link target, nor a library or repository tag; a plain data block may hold one", { skip: ONLY_3 }, async () => {
+  const refused: Array<[string, RegExp]> = [
+    ["Intro.\n\n```#thing\na: \"$\"\n```\n", /tagged-data-dollar/],
+    ["Intro.\n\n```#meta/library/remote\nname: X\nuri: https://example.com/X.md\n```\n", /library-tag/],
+    ["---\ntags: meta/library\n---\nIntro.\n", /library-tag/],
+    ["Intro.\n\nSee [[Projects/Costs in $]].\n", /link target with `\$`/],
+  ];
+  for (const [content, why] of refused) {
+    const r = await alice.call("create-note", { filename: track(unique("Projects/Dollar")), content });
+    assert.equal(r.isError, true, content);
+    assert.match(r.text, why);
+    assert.match(r.text, /Nothing was written\./);
+  }
+  const named = await alice.call("create-note", { filename: unique("Projects/Costs $"), content: "Text.\n" });
+  assert.equal(named.isError, true, named.text);
+  assert.match(named.text, /holds `\$`/);
+  const ok = await alice.call("create-note", { filename: track(unique("Projects/Data")), content: "Intro.\n\nCosts $5.\n\n```data\nprice: \"$5\"\n```\n" });
+  assert.equal(ok.isError, false, ok.text);
 });
 
 test("write filter: edit-note filters the resulting page, not the edit", async () => {
@@ -128,6 +189,16 @@ test("file types: .md and the configured .csv are written; .png is refused; .htm
     assert.match(r.text, /^Refused by the file-type rule: ".*" files are executed or served as code/, f);
   }
   assert.ok(server.logs.some((l) => l.includes("config.relaxed") && l.includes(".csv")), "an extra file type is reported as a relaxed setting");
+});
+
+test("a check time limit above the shipped one is reported as a relaxed setting", async () => {
+  assert.ok(!server.logs.some((l) => l.includes("config.relaxed") && l.includes("MCP_CHECK_TIMEOUT")), "the shipped limit is not reported");
+  const s = await startServer({ env: { MCP_CHECK_TIMEOUT: "3s" } });
+  try {
+    assert.ok(s.logs.some((l) => l.includes("config.relaxed") && l.includes("MCP_CHECK_TIMEOUT") && l.includes("3 s")), s.logs.join("\n"));
+  } finally {
+    await s.stop();
+  }
 });
 
 test("edit-note: the revision as create-note and read-note return it is accepted, with or without quotation marks", async () => {
@@ -266,7 +337,7 @@ test("write filter: a page whose check does not end within the time limit is ref
   const refused = await pending;
   const ms = performance.now() - t0;
   assert.equal(refused.isError, true, "accepted?");
-  assert.match(refused.text, /^Refused by the write filter: the check took more than 2000 ms: the page's Markdown is too costly to parse, so whether it holds code is undecidable\. Nothing was written\./);
+  assert.match(refused.text, /^Refused by the write filter: the check took more than 2000 ms: whether the page holds code is undecidable\. Nothing was written\./);
   assert.ok(ms >= 2000 && ms < 6000, `${Math.round(ms)} ms`);
   assert.equal((await sb.read(T.alice, "alpha", `${big}.md`)).status, 404, "nothing was written");
 

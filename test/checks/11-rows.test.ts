@@ -103,7 +103,6 @@ out.describeSchema = {pcall(index.describeSchema)}
 out.tagSchema = {pcall(index.tagSchema, "rowcheck")}
 out.aggregates = {pcall(index.aggregates)}
 out.isAvailable = {pcall(index.isAvailable)}
-out.extractFrontmatter = {pcall(index.extractFrontmatter, "---\\na: 1\\n---\\n")}
 return out`)) as Record<string, unknown>;
   for (const f of NO_PAGE_DATA) {
     assert.equal((r[f] as unknown[] | undefined)?.[0], true, `index.${f} answers: ${JSON.stringify(r[f])}`);
@@ -177,11 +176,11 @@ return out`)) as Record<string, { n: number; mine: number; bad: Array<{ ref: str
 });
 
 test("rows: the server's filter hides the denied page in the expansion, and in the editor's query and Linked Mentions; the allowed page shows; nothing is hidden without it", async () => {
-  const md = (await lua(renderScript(TARGET, RULES))) as { markdown: string };
+  const md = (await lua(renderScript(S.gamma, TARGET, RULES))) as { markdown: string };
   assert.match(md.markdown, /rowcheck task open/, "the allowed page's task (positive control)");
   assert.doesNotMatch(md.markdown, /hidden/, md.markdown);
   try {
-    const filtered = await shown(navigateScript(TARGET, RULES));
+    const filtered = await shown(navigateScript(S.gamma, TARGET, RULES));
     assert.ok(filtered.some((r) => r.startsWith(`${OPEN}@`)), `the allowed page's task and mention show: ${filtered.join(", ")}`);
     assert.deepEqual(filtered.filter((r) => r.startsWith(HIDDEN)), [], "nothing of the denied page");
   } finally {

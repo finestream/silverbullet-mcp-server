@@ -6,7 +6,7 @@ import type { Config } from "./config.ts";
 import type { Credential } from "./credentials.ts";
 import type { SilverBullet } from "./sb.ts";
 import { SHIPPED_ALLOWLIST } from "./filter/allowlist.ts";
-import { assetKind, BLANK_PAGE, indexCheckScript, NO_PAGE_DATA, OBJECT_FUNCTIONS, ROW_FUNCTIONS, rowRulesLua, CURRENT_PAGE_SCRIPT, INSPECT_SCRIPT, LOADS_SCRIPT, Renderer, type VerifyScreen, judgeLoads, judgeScreen, jsEval, loadedPath, LOADS_BUFFER, luaString, navigateScript, parseLoads, parseRedaction, parseUses, redactionWarnings, redactScript, renderScript, RESTORE_SCRIPT, UNDO_SCRIPT, type Seen } from "./render.ts";
+import { assetKind, blockedWarning, guardBeginJs, guardEndJs, restoreScript, type Guard, BLANK_PAGE, indexCheckScript, NO_PAGE_DATA, OBJECT_FUNCTIONS, ROW_FUNCTIONS, rowRulesLua, CURRENT_PAGE_SCRIPT, INSPECT_SCRIPT, LOADS_SCRIPT, Renderer, type VerifyScreen, judgeLoads, judgeScreen, jsEval, loadedPath, LOADS_BUFFER, luaString, navigateScript, PARAGRAPHS_INDEXED, parseLoads, parseRedaction, parseUses, redactionWarnings, redactScript, renderScript, RESTORE_SCRIPT, UNDO_SCRIPT, type Seen, ESCAPED_PROBE, escapeProbeScript, INDEX_PROBE_KEY, REBOOT_SCRIPT, REINDEX_SCRIPT } from "./render.ts";
 
 test("loads: a resource-timing URL of the space's file API becomes the file's path, decoded; everything else is ignored", () => {
   assert.equal(loadedPath("http://silverbullet:3000/gamma/.fs/Projects/One.md", "gamma"), "Projects/One.md");
@@ -27,8 +27,8 @@ test("loads: the read script's JSON becomes the files of the space, in order and
     full: false,
     urls: ["http://h/gamma/.fs/Rendered.md", "http://h/gamma/.fs/Projects/One.md", "http://h/gamma/.fs", "http://h/gamma/.fs/Rendered.md", "http://h/gamma/.client/x.js"],
   });
-  assert.deepEqual(parseLoads(raw, "gamma"), { files: ["Rendered.md", "Projects/One.md"], full: false, entries: 5 });
-  assert.deepEqual(parseLoads(JSON.stringify({ full: true, urls: [] }), "gamma"), { files: [], full: true, entries: 0 });
+  assert.deepEqual(parseLoads(raw, "gamma"), { files: ["Rendered.md", "Projects/One.md"], full: false, entries: 5, blocked: [] });
+  assert.deepEqual(parseLoads(JSON.stringify({ full: true, urls: [] }), "gamma"), { files: [], full: true, entries: 0, blocked: [] });
   assert.throws(() => parseLoads(undefined, "gamma"), /no resource timing/);
   assert.throws(() => parseLoads("{", "gamma"), SyntaxError);
 });
@@ -54,16 +54,31 @@ test("judge: blind when the page's own read is missing or the browser dropped en
 });
 
 test("scripts: the render and navigate scripts start the resource timing before the page is read or shown; restore parks the runtime on the blank page", () => {
-  const render = renderScript("Notes/Page");
+  const render = renderScript("gamma", "Notes/Page");
   const begin = render.indexOf("clearResourceTimings");
   assert.ok(begin > 0 && begin < render.indexOf("space.readPage(name)"), "timing cleared before the page is read");
   assert.ok(render.indexOf("getEntriesByType") > render.indexOf("markdown.expandMarkdown"), "timing read after the expansion");
   assert.match(render, /result\.loads = loads/);
-  const navigate = navigateScript("Notes/Page");
+  assert.match(render, /window\.__sbmcpSince = p\.now\(\)/, "the start of the record is kept");
+  assert.match(LOADS_SCRIPT, /filter\(\(e\) => e\.startTime \+ e\.duration >= since\)/, "fetches that ended before the record began are left out");
+  assert.match(INSPECT_SCRIPT, /e\.startTime \+ e\.duration >= since/);
+  const navigate = navigateScript("gamma", "Notes/Page");
   assert.ok(navigate.indexOf("clearResourceTimings") < navigate.indexOf("editor.navigate"), "timing cleared before the navigation");
   assert.match(RESTORE_SCRIPT, new RegExp(`editor\\.navigate\\(\\[\\[\\n${BLANK_PAGE}\\]\\]\\)`));
   assert.equal(luaString("a]]b"), "[=[\na]]b]=]");
   assert.equal(luaString("a]"), "[=[\na]]=]", "a closing bracket at the end does not close the literal");
+});
+
+test("scripts: the paragraph probe runs first when asked, before the page is read or shown, and only then", () => {
+  const probe = /pcall\(config\.get, "index\.paragraph\.all", false\)/;
+  const render = renderScript("gamma", "Notes/Page", null, { text: "x", probeParagraphs: true });
+  assert.match(render, probe);
+  assert.ok(render.search(probe) < render.indexOf("space.readPage(name)"), "probed before the page is read");
+  assert.ok(render.includes(`error(${luaString(PARAGRAPHS_INDEXED)})`));
+  assert.doesNotMatch(renderScript("gamma", "Notes/Page", null, { text: "x" }), probe);
+  const navigate = navigateScript("gamma", "Notes/Page", null, { probeParagraphs: true });
+  assert.ok(navigate.search(probe) >= 0 && navigate.search(probe) < navigate.indexOf("editor.navigate"), "probed before the page is shown");
+  assert.doesNotMatch(navigateScript("gamma", "Notes/Page"), probe);
 });
 
 test("row filter: every index function of the shipped allowlist is filtered or classified as carrying no page data, once", () => {
@@ -77,11 +92,11 @@ test("row filter: the rules travel as Lua tables with the rendered page; none wi
   assert.equal(rowRulesLua(null, "P"), "nil");
   const rules = { exact: new Map([["CONFIG", false]]), folders: new Map([["Library/", false], ["Library/Open/", true]]), root: true };
   assert.equal(rowRulesLua(rules, "Notes/P"), "{exact = {[([[\nCONFIG]])] = false}, folders = {[([[\nLibrary/]])] = false, [([[\nLibrary/Open/]])] = true}, root = true, own = [[\nNotes/P]]}");
-  const render = renderScript("Notes/P", rules);
+  const render = renderScript("gamma", "Notes/P", rules);
   assert.ok(render.indexOf("sbmcp_shadow()\nsbmcp_rows({exact") > 0, "installed with the shadow");
   assert.ok(render.indexOf("sbmcp_rows(") < render.indexOf("clearResourceTimings"), "before the page is read");
-  assert.match(renderScript("Notes/P"), /\nsbmcp_rows\(nil\)\n/, "no rules: shims left behind are restored, none installed");
-  assert.match(navigateScript("Notes/P", rules), /sbmcp_shadow\(\)\nsbmcp_rows\(\{exact = [\s\S]*\}\)\njs\.window\.eval[\s\S]*editor\.navigate/);
+  assert.match(renderScript("gamma", "Notes/P"), /\nsbmcp_rows\(nil\)\n/, "no rules: shims left behind are restored, none installed");
+  assert.match(navigateScript("gamma", "Notes/P", rules), /sbmcp_shadow\(\)\nsbmcp_rows\(\{exact = [\s\S]*\}\)\n_G\.__sbmcp_token = [\s\S]*?\njs\.window\.eval[\s\S]*editor\.navigate/);
   for (const f of [...ROW_FUNCTIONS, ...OBJECT_FUNCTIONS]) assert.ok(render.includes(`"${f}"`) || render.includes(`index.${f} = function`), `${f} is shimmed`);
   for (const f of NO_PAGE_DATA) assert.ok(!render.includes(`"${f}"`), `${f} is left alone`);
   assert.match(RESTORE_SCRIPT, /for f, fn in pairs\(_G\.__sbmcp_index_saved\) do index\[f\] = fn end/, "the restore puts the originals back");
@@ -211,18 +226,21 @@ const fakePng = () => {
   return b;
 };
 type Look = { presented: string[]; uses: Array<[string, string]> };
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
 function fakeRenderer(opts: { looks: (n: number) => Look; acted: (n: number) => string[]; slowInspect?: (n: number) => number; renderTimeout?: number }) {
   const calls: string[] = [];
   let inspects = 0;
   let redactions = 0;
+  let navigated: string | undefined;
   const loads = (presented: string[]) => JSON.stringify({ full: false, urls: [`${BASE}${PAGE}.md`, ...presented.map((p) => BASE + p)], initiators: ["fetch", ...presented.map(() => "img")] });
   const sb = {
     async lua(_token: string, _space: string, script: string) {
       if (script === CURRENT_PAGE_SCRIPT) return calls.push("current"), BLANK_PAGE;
-      if (script === navigateScript(PAGE)) return calls.push("navigate"), PAGE;
+      const token = script.match(UUID)?.[0];
+      if (token && script === navigateScript("gamma", PAGE, null, {}, token)) return calls.push("navigate"), (navigated = token), PAGE;
       if (script === LOADS_SCRIPT) return { page: PAGE, loads: loads(opts.looks(inspects).presented) };
       if (script === UNDO_SCRIPT) return calls.push("undo"), 0;
-      if (script === RESTORE_SCRIPT) return calls.push("restore"), true;
+      if (script === restoreScript(navigated ?? "")) return calls.push("restore"), true;
       if (script === INSPECT_SCRIPT) {
         const n = inspects++;
         calls.push("inspect");
@@ -249,7 +267,7 @@ function fakeRenderer(opts: { looks: (n: number) => Look; acted: (n: number) => 
     if (last && (j.redact.font.length || j.redact.style.length || j.redact.image.length)) throw new Error("refused: unsettled");
     return j.redact;
   };
-  const shot = () => renderer.screenshot({ user: "alice", token: "t" } as Credential, "gamma", PAGE, {}, verify);
+  const shot = () => renderer.screenshot({ user: "alice", token: "t" } as Credential, "gamma", PAGE, {}, async () => ({ input: {}, verify }));
   return { shot, calls };
 }
 
@@ -285,4 +303,218 @@ test("screenshot loop: when the deadline passes after the capture, the screensho
   const r = await shot();
   assert.equal(r.width, 800);
   assert.equal(calls.at(-1), "restore");
+});
+
+/** Runs the guard's script in a stand-in window whose `fetch` answers with the URL it was given, with a revision for pages. */
+function guardWindow(guard: Guard | null, token = "A") {
+  const W: Record<string, unknown> = { location: { href: "http://sb.test/gamma/Notes/Page", origin: "http://sb.test" } };
+  const own = async (input: unknown) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const answer = new Response(`read ${url}`, { status: url.includes("Missing") ? 404 : 200, headers: url.endsWith(".md") ? { ETag: `"e-${url.split("/").at(-1)}"` } : {} });
+    return answer;
+  };
+  W.fetch = own;
+  const run = (js: string) => new Function("window", `return ${js}`)(W);
+  run(guardBeginJs("gamma", guard, token));
+  const read = (input: unknown, init?: RequestInit) =>
+    (W.fetch as typeof fetch)(input as string, init).then(
+      (r) => r.text(),
+      (e: Error) => `refused: ${e.message}`,
+    );
+  return { W, own, run, read };
+}
+
+test("guard: only the pages it lets through are read; others are refused and recorded, meta reads and other files pass", async () => {
+  const { W, read } = guardWindow({ block: ["Text/Shown.md"], only: ["Notes/Page.md", "Notes/Clean.md"] });
+  assert.equal(await read("/gamma/.fs/Notes/Page.md"), "read /gamma/.fs/Notes/Page.md");
+  assert.equal(await read("http://sb.test/gamma/.fs/Notes/Clean.md"), "read http://sb.test/gamma/.fs/Notes/Clean.md");
+  assert.match(await read("/gamma/.fs/Notes/Other.md"), /^refused/);
+  assert.match(await read("/gamma/.fs/text/SHOWN.md"), /^refused/, "the block list is compared without case");
+  assert.match(await read(new Request("http://sb.test/gamma/.fs/Notes/Other%20Page.md")), /^refused/);
+  assert.match(await read("/gamma/.fs/Notes/Clean.md", { method: "GET" }), /^read/);
+  assert.match(await read("/gamma/.fs/Notes/Other.md", { headers: { "X-Get-Meta": "true" } }), /^read/, "a meta read returns no content");
+  assert.match(await read("/gamma/.fs/Notes/Other.md", { method: "PUT" }), /^read/, "writes are not the guard's");
+  assert.match(await read("/gamma/.fs/Pics/a.png"), /^read/);
+  assert.match(await read("/gamma/.fs/%E0%A4%A.md"), /^refused/, "an undecodable path is refused");
+  assert.match(await read("http://other.test/gamma/.fs/Notes/Other.md"), /^read/);
+  assert.deepEqual(W.__sbmcpBlocked, ["Notes/Other.md", "text/SHOWN.md", "Notes/Other Page.md", "/gamma/.fs/%E0%A4%A.md"]);
+});
+
+test("guard: every read of the space that passes is recorded with the revision of its answer, with a guard or without one", async () => {
+  const { W, read } = guardWindow(null);
+  assert.match(await read("/gamma/.fs/Notes/Page.md"), /^read/);
+  assert.match(await read("/gamma/.fs/Notes/Missing.md"), /^read/);
+  assert.match(await read("/gamma/.fs/Pics/a.png"), /^read/);
+  assert.match(await read("/gamma/.fs/Notes/Other.md", { headers: { "X-Get-Meta": "true" } }), /^read/);
+  assert.deepEqual(W.__sbmcpRead, [
+    ["Notes/Page.md", '"e-Page.md"'],
+    ["Notes/Missing.md", null],
+    ["Pics/a.png", null],
+  ]);
+  const loads = parseLoads(JSON.stringify({ urls: [], read: W.__sbmcpRead }), "gamma");
+  assert.deepEqual(loads.read, [
+    { file: "Notes/Page.md", etag: '"e-Page.md"' },
+    { file: "Notes/Missing.md", etag: null },
+    { file: "Pics/a.png", etag: null },
+  ]);
+  assert.equal(parseLoads(JSON.stringify({ urls: [], read: null }), "gamma").read, undefined, "nothing recorded: no list");
+  // A record that is not a path with a revision, or whose revision could not be read, is malformed: the render check refuses it.
+  for (const read of [[["A.md"]], [[1, "x"]], ["A.md"], [["A.md", 5]], [["A.md", "?"]], "x", {}]) {
+    assert.equal(parseLoads(JSON.stringify({ urls: [], read }), "gamma").readMalformed, true, JSON.stringify(read));
+  }
+  assert.equal(parseLoads(JSON.stringify({ urls: [], read: [["A.md", null]] }), "gamma").readMalformed, undefined);
+});
+
+test("guard: without `only`, only the block list is refused; with no guard nothing is; a guard left behind is removed first", async () => {
+  const a = guardWindow({ block: ["Text/Shown.md"], only: null });
+  assert.match(await a.read("/gamma/.fs/Notes/Other.md"), /^read/);
+  assert.match(await a.read("/gamma/.fs/Text/Shown.md"), /^refused/);
+  // A guard left behind by an interrupted call: the next begin restores the window's own fetch first.
+  a.run(guardBeginJs("gamma", null, "B"));
+  assert.equal(a.W.__sbmcpFetch, a.own, "never a guard around a guard");
+  assert.match(await a.read("/gamma/.fs/Text/Shown.md"), /^read/, "no guard: nothing is refused");
+  assert.deepEqual(a.W.__sbmcpBlocked, []);
+  assert.equal(a.run(guardEndJs("B")), true);
+  assert.equal(a.W.fetch, a.own);
+  assert.equal(a.run(guardEndJs(null)), false, "nothing left to remove");
+});
+
+test("guard: calls that overlap: the end of a call that ran past its deadline leaves the guard of the call after it, and its reads are not recorded as that call's", async () => {
+  const w = guardWindow({ block: ["Text/Shown.md"], only: null }, "A");
+  const aBlocked = w.W.__sbmcpBlocked;
+  // A's read is under way when B begins.
+  const late = (w.W.fetch as typeof fetch)("/gamma/.fs/Notes/Late.md");
+  w.run(guardBeginJs("gamma", { block: ["Text/Other.md"], only: null }, "B"));
+  const bGuard = w.W.fetch;
+  await late;
+  assert.deepEqual(w.W.__sbmcpRead, [], "A's read that ended after B began is not B's");
+  // A ends now: its end and its restore leave B's guard in place.
+  assert.equal(w.run(guardEndJs("A")), false);
+  assert.equal(w.W.fetch, bGuard);
+  assert.match(await w.read("/gamma/.fs/Text/Other.md"), /^refused/, "B's guard still refuses");
+  assert.deepEqual(w.W.__sbmcpBlocked, ["Text/Other.md"]);
+  assert.deepEqual(aBlocked, []);
+  // B ends: the window's own fetch again.
+  assert.equal(w.run(guardEndJs("B")), true);
+  assert.equal(w.W.fetch, w.own);
+  // The restore scripts carry the same check, for the guard and for the shadow and the row filter.
+  const restore = restoreScript("A");
+  assert.ok(restore.includes(luaString(guardEndJs("A"))), "the guard is removed only while it is A's");
+  assert.match(restore, /\nsbmcp_restore\(\[\[\nA\]\]\)\n/, "the shadow and the row filter are restored only while they are A's");
+  assert.match(RESTORE_SCRIPT, /\nsbmcp_restore\(\)\n/, "without a token: whatever is installed");
+  assert.match(restore, /if token ~= nil and _G\.__sbmcp_token ~= token then return false end/);
+  const render = renderScript("gamma", "P", null, {}, "R");
+  assert.match(render, /_G\.__sbmcp_token = token\n/);
+  assert.match(render, /\nsbmcp_restore\(token\)\n/);
+  assert.ok(render.includes(luaString(guardEndJs("R"))), "the render removes its own guard only");
+});
+
+test("scripts: the guard is installed before the timing begins, the guard is removed after the timing is read, and no page variables are refreshed", () => {
+  const guard: Guard = { block: ["T.md"], only: ["Notes/Page.md"] };
+  const render = renderScript("gamma", "Notes/Page", null, { text: "x", guard });
+  const begin = render.indexOf("W.__sbmcpBlocked = blocked");
+  assert.ok(begin > 0 && begin < render.indexOf("clearResourceTimings"), "guard, then timing");
+  assert.ok(render.indexOf("getEntriesByType") < render.lastIndexOf("W.fetch = W.__sbmcpFetch"), "removed after the timing is read");
+  assert.ok(render.lastIndexOf("W.fetch = W.__sbmcpFetch") < render.indexOf("if not ok then error(result) end"), "removed before an error is raised");
+  assert.ok(!render.includes("file:changed"), "the render does not have the client compare page variables first (SilverBullet 3: docs/security.md, section 12)");
+  const navigate = navigateScript("gamma", "Notes/Page", null, { guard });
+  assert.ok(navigate.indexOf("W.__sbmcpBlocked = blocked") < navigate.indexOf("editor.navigate"));
+  assert.match(RESTORE_SCRIPT, /W\.fetch = W\.__sbmcpFetch/, "the restore of a screenshot removes it");
+  assert.deepEqual(parseLoads(JSON.stringify({ urls: [], blocked: ["A.md", "A.md"] }), "gamma").blocked, ["A.md"]);
+  assert.deepEqual(blockedWarning({ files: [], full: false, entries: 0, blocked: ["A.md", "B.md"] }).length, 1);
+  assert.deepEqual(blockedWarning({ files: [], full: false, entries: 0 }), []);
+});
+
+test("escape check: on SilverBullet 3 with findings in indexed text, a runtime reloads, reindexes and is probed once per state of the libraries; a failed probe keeps them blocking", async () => {
+  const scripts: string[] = [];
+  let probe: { indexed: unknown; preview: unknown } = { indexed: ESCAPED_PROBE, preview: ESCAPED_PROBE };
+  const sb = {
+    async lua(_token: string, _space: string, script: string) {
+      if (script === REBOOT_SCRIPT) return scripts.push("reboot"), true;
+      if (script === "return 1") return 1;
+      if (script === REINDEX_SCRIPT) return scripts.push("reindex"), true;
+      if (script === escapeProbeScript("Report")) return scripts.push("probe"), probe;
+      if (script.includes("expandMarkdown")) return { markdown: "x", shim: false, loads: JSON.stringify({ full: false, urls: [], initiators: [] }) };
+      throw new Error(`unexpected script: ${script.slice(0, 60)}`);
+    },
+  };
+  const state = new State("Report", "scan");
+  const s = state.space("gamma");
+  s.release = "3.0.0";
+  s.codeFingerprint = "f1";
+  s.findings = [{ page: "P", line: 1, rule: "denied-name", detail: "", scope: "index" }];
+  const config = { renderParallel: 1, renderTimeout: 60_000, indexWait: 0, reportPage: "Report" } as unknown as Config;
+  const renderer = new Renderer({ sb: sb as unknown as SilverBullet, state, config, log: new Log("error", () => {}) });
+  const user = { user: "alice", token: "t" } as Credential;
+  const render = async () => {
+    let escaped: boolean | undefined;
+    await renderer.render(user, "gamma", "P", async (_deadline, facts) => {
+      escaped = facts.indexEscaped;
+      return { input: {}, verify: () => {} };
+    });
+    return escaped;
+  };
+  assert.equal(await render(), true);
+  assert.deepEqual(scripts, ["reboot", "reindex", "probe"]);
+  // The same state of the libraries: not checked again.
+  assert.equal(await render(), true);
+  assert.equal(scripts.length, 3);
+  // A change in Library/ (a new fingerprint), with a probe that comes back unescaped: blocking, and the reason kept.
+  s.codeFingerprint = "f2";
+  probe = { indexed: "$", preview: ESCAPED_PROBE };
+  assert.equal(await render(), false);
+  assert.match(s.escapeWhy, /came back unescaped/);
+  assert.match(state.renderBlock("gamma") ?? "", /not been verified to store escaped: the report page's probe value came back unescaped/);
+  // Not tried again within the retry time.
+  assert.equal(await render(), false);
+  assert.equal(scripts.length, 6);
+  // No findings in indexed text, or SilverBullet 2: no check at all.
+  s.codeFingerprint = "f3";
+  s.findings = [{ page: "P", line: 1, rule: "denied-name", detail: "", scope: "page" }];
+  assert.equal(await render(), false);
+  s.findings = [{ page: "P", line: 1, rule: "denied-name", detail: "", scope: "index" }];
+  s.release = "2.12.1";
+  assert.equal(await render(), false);
+  assert.equal(scripts.length, 6);
+});
+
+test("escape check: a reboot of the runtime for the index wait clears what the check verified; the next render checks again", async () => {
+  const scripts: string[] = [];
+  let stale = false;
+  const sb = {
+    async lua(_token: string, _space: string, script: string) {
+      if (script === REBOOT_SCRIPT) return scripts.push("reboot"), true;
+      if (script === "return 1") return 1;
+      if (script === REINDEX_SCRIPT) return scripts.push("reindex"), true;
+      if (script === escapeProbeScript("Report")) return scripts.push("probe"), { indexed: ESCAPED_PROBE, preview: ESCAPED_PROBE };
+      if (script === indexCheckScript(["P"])) return stale ? { count: 1, pages: ["P"] } : { count: 0, pages: [] };
+      if (script.includes("expandMarkdown")) return { markdown: "x", shim: false, loads: JSON.stringify({ full: false, urls: [], initiators: [] }) };
+      throw new Error(`unexpected script: ${script.slice(0, 60)}`);
+    },
+  };
+  const state = new State("Report", "scan");
+  const s = state.space("gamma");
+  s.release = "3.0.0";
+  s.codeFingerprint = "f1";
+  s.findings = [{ page: "P", line: 1, rule: "denied-name", detail: "", scope: "index" }];
+  const config = { renderParallel: 1, renderTimeout: 60_000, indexWait: 0, reportPage: "Report" } as unknown as Config;
+  const renderer = new Renderer({ sb: sb as unknown as SilverBullet, state, config, log: new Log("error", () => {}) });
+  const user = { user: "alice", token: "t" } as Credential;
+  const render = () => renderer.render(user, "gamma", "P", async () => ({ input: {}, verify: () => {} }));
+  await render();
+  assert.deepEqual(scripts, ["reboot", "reindex", "probe"]);
+  // A write the index does not take within the wait: the runtime is rebooted, and the escape is checked again.
+  stale = true;
+  state.recordWrite("gamma", "P");
+  await render();
+  assert.deepEqual(scripts, ["reboot", "reindex", "probe", "reboot", "reboot", "reindex", "probe"]);
+});
+
+test("escape check: the scripts use the documented reload and reindex commands, and read the report page's probe value", () => {
+  assert.match(REBOOT_SCRIPT, /^system\.reboot\(\)/);
+  assert.match(REINDEX_SCRIPT, /editor\.invokeCommand\("Space: Reindex"\)/);
+  const probe = escapeProbeScript("MCP Server");
+  assert.match(probe, new RegExp(`index\\.getObjectByRef\\(name, "page", name\\)`));
+  assert.ok(probe.includes(INDEX_PROBE_KEY));
+  assert.match(probe, /index\.previewProcessedObjects/);
 });

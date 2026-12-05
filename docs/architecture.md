@@ -17,7 +17,7 @@ The goals are stated once, in the [README](../README.md#goals); this document sa
 | Auth, phase 2 | OAuth 2.1 **resource server** beside the static bearers; an external OIDC provider (for example Keycloak) issues the tokens; the user claim selects the entry in the same map ([oauth.md](oauth.md)) |
 | Auth, behind Cloudflare Access | The **assertion Access adds** to a request it let through is verified (team domain's keys, AUD tag); its e-mail address selects the entry in the same map ([cloudflare-access.md](cloudflare-access.md)) |
 | Access control | SilverBullet is the ceiling; below it an **access list** per user or group, space and path (`r`, `w`, `d`, `x`, `-`), deny by default, the most specific path wins, applied to every tool |
-| Content | Pages hold no code: a **write filter** with an **allowlist** of the functions a page may call, a **scan** of the space, an **index-time transform** in `CONFIG` (SilverBullet 2), a **refusal to serve** while a control is missing, and **no rendering in a space with findings** ([security.md](security.md)) |
+| Content | Pages hold no code: a **write filter** with an **allowlist** of the functions a page may call, a **scan** of the space, an **index-time transform** (in `CONFIG` on SilverBullet 2; on 3 in `Library/`, storing `$` escaped in the index), a **refusal to serve** while a control is missing, and **no rendering in a space with findings** ([security.md](security.md)) |
 | Addressing | A **`space` parameter** on every tool (default: the user's default space); a `list-spaces` tool |
 | Space discovery | `GET /<space>/.config` with the user's token: it lists every space prefix and the user's `readOnly` flag; each space is probed with the user's token |
 | Raw read | `/.fs` API with `ETag` / `If-Match`; never touches the Runtime API |
@@ -214,7 +214,7 @@ Changes in SilverBullet that would simplify or strengthen this architecture. Eac
 
 ## Test instance
 
-The measurements were taken on the compose set-up of [`test/`](../test/): SilverBullet 2.12 in multi-space mode, two spaces, two users with different grants, bootstrapped through the admin API in one command (idempotent, tokens written to a git-ignored state file).
+The measurements were taken on the compose set-up of [`test/`](../test/): SilverBullet in multi-space mode (3.0.0, the release the server supports; the earlier measurements in [facts/](facts/) also on 2.12.1), two spaces, two users with different grants, bootstrapped through the admin API in one command (idempotent, tokens written to a git-ignored state file).
 
 | Space | Path | alice | bob | scan |
 |---|---|---|---|---|

@@ -13,9 +13,13 @@
 // there).
 
 import { parser as luaParser } from "./vendor/silverbullet/parse-lua.js";
-import { parser as mdParser } from "@lezer/markdown";
-import type { SyntaxNode } from "@lezer/common";
+import type { SyntaxNode, Tree } from "@lezer/common";
+import { parseMarkdown } from "./markdown.ts";
 import { isNeverAllowed, isReviewedMember, type Allowlist } from "./allowlist.ts";
+import { prepare, type PageVariables } from "./variables.ts";
+
+/** The rule of a page variable the filter refuses, or of a variable used in a way it refuses (variables.ts). */
+export const VARIABLE_RULE = "page-variable";
 
 export type Violation = {
   rule: string;
@@ -53,8 +57,16 @@ const TAG_ARGUMENT: Record<string, number> = {
   "index.getObjectByRef": 1,
 };
 
+/**
+ * Allowed functions that take options the filter does not accept: at most this many arguments.
+ * `mermaid.diagram` (the diagram library) takes the diagram, and options that size the result.
+ */
+const MOST_ARGUMENTS: Record<string, number> = {
+  "mermaid.diagram": 1,
+};
+
 /** The opening marker of a baked section (client/baked_sections/regions.ts): its expression is re-evaluated by a person's command. */
-const BAKED_OPEN = /<!--#lua\s+([\s\S]*?)-->/g;
+export const BAKED_OPEN = /<!--#lua\s+([\s\S]*?)-->/g;
 const SCRIPT_TAGS = new Set(["space-lua", "space-style"]);
 
 /**
@@ -239,7 +251,7 @@ export function isCodePlace(page: string, libraryOnly: boolean): boolean {
 export const codePlaces = (libraryOnly: boolean) => (libraryOnly ? "Library/" : "CONFIG and Library/");
 
 /** Steps the directive scan may still take on a page; below zero it gives up. */
-type Budget = { left: number };
+export type Budget = { left: number };
 
 /** The index after the `}` that closes the `${` at `start` by counting braces, as 2.12 does and 3.0 falls back to; -1 without one. */
 function braceEnd(text: string, start: number, budget: Budget): number {
@@ -309,15 +321,25 @@ function luaEnd(text: string, start: number, budget: Budget): number {
  * The bodies a `${` at `start` may have: by the end 2.12 takes and by the one 3.0 takes, and, as 3.0
  * reads a directive in a table cell, with `\|` for `|`. Empty when neither release finds an end.
  */
-function directiveBodies(text: string, start: number, budget: Budget): Array<{ body: string; to: number }> {
-  const out: Array<{ body: string; to: number }> = [];
-  for (const to of new Set([braceEnd(text, start, budget), luaEnd(text, start, budget)])) {
+export function directiveBodies(text: string, start: number, budget: Budget): Array<{ body: string; to: number }> {
+  return scanDirective(text, start, budget).bodies;
+}
+
+/**
+ * The bodies, and whether each release's scanner finds no end (`braceOpen` for 2.12, `luaOpen` for
+ * 3.0). A start that either release does not close is refused.
+ */
+export function scanDirective(text: string, start: number, budget: Budget): { bodies: Array<{ body: string; to: number }>; braceOpen: boolean; luaOpen: boolean } {
+  const brace = braceEnd(text, start, budget);
+  const lua = luaEnd(text, start, budget);
+  const bodies: Array<{ body: string; to: number }> = [];
+  for (const to of new Set([brace, lua])) {
     if (to < 0) continue;
     const body = text.slice(start + 2, to - 1);
-    out.push({ body, to });
-    if (body.includes("\\|")) out.push({ body: body.replaceAll("\\|", "|"), to });
+    bodies.push({ body, to });
+    if (body.includes("\\|")) bodies.push({ body: body.replaceAll("\\|", "|"), to });
   }
-  return out;
+  return { bodies, braceOpen: brace < 0, luaOpen: lua < 0 };
 }
 
 /**
@@ -362,10 +384,16 @@ export function verdictOf(source: string, analysis: Analysis, transclusion?: Tra
   return { ok: violations.length === 0, violations, directives: analysis.directives };
 }
 
-export function analysePage(source: string, allow: Allowlist): Analysis {
+/**
+ * The parse and the code rules. With `vars` (the page's variables, variables.ts) a definition the
+ * filter allows is judged by its value, every other directive with each variable replaced by its
+ * value, and a refused definition is a violation of its own (`page-variable`); without, every
+ * definition is refused as the expression that does not parse it is. `tree`: the page's Markdown
+ * tree when the caller has parsed it already (shown.ts), so that it is parsed once.
+ */
+export function analysePage(source: string, allow: Allowlist, vars?: PageVariables, tree: Tree = parseMarkdown(source)): Analysis {
   const violations: Violation[] = [];
   const lineOf = lineIndex(source);
-  const tree = mdParser.parse(source);
   const codeRanges: [number, number][] = [];
   const fencePositions = new Set<number>();
 
@@ -419,9 +447,23 @@ export function analysePage(source: string, allow: Allowlist): Analysis {
     if (bodies.length === 0) continue;
     directives++;
     const seen = new Set<string>();
-    for (const { body, to } of bodies) {
-      budget.left -= body.length;
-      for (const v of checkExpression(body, allow)) {
+    for (const { body: written, to } of bodies) {
+      budget.left -= written.length;
+      let body = written;
+      const found: Reason[] = [];
+      let refusedDefinition = false;
+      if (vars) {
+        const p = prepare(written, vars, "text");
+        if (p.kind === "refused") {
+          found.push({ rule: VARIABLE_RULE, detail: `${p.name}: ${p.why}` });
+          refusedDefinition = true;
+        } else {
+          if (p.kind === "body" && p.problem) found.push({ rule: VARIABLE_RULE, detail: p.problem });
+          body = p.body;
+        }
+      }
+      if (!refusedDefinition) found.push(...checkExpression(body, allow));
+      for (const v of found) {
         const key = `${v.rule}\n${v.detail}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -466,7 +508,14 @@ export function checkExpression(body: string, allow: Allowlist): Reason[] {
   const tree = luaParser.parse(src);
   const text = (n: SyntaxNode) => src.slice(n.from, n.to);
   const short = (n: SyntaxNode) => text(n).slice(0, 40);
+  // SilverBullet refuses a body when any node of its tree is an error (`findFirstParseError` of
+  // client/space_lua/parse.ts at tag 3.0.0), wherever the walk below stops; so every node is looked at.
   let errors = 0;
+  tree.iterate({
+    enter: (n) => {
+      if (n.type.isError) errors++;
+    },
+  });
   const push = (rule: string, detail: string) => {
     const key = `${rule}\n${detail}`;
     if (!seen.has(key)) {
@@ -538,10 +587,7 @@ export function checkExpression(body: string, allow: Allowlist): Reason[] {
   };
 
   const walk = (n: SyntaxNode, scope: Scope) => {
-    if (n.type.isError) {
-      errors++;
-      return;
-    }
+    if (n.type.isError) return;
     switch (n.name) {
       case "FunctionDef":
       case "Function":
@@ -616,6 +662,8 @@ export function checkExpression(body: string, allow: Allowlist): Reason[] {
           // a query aggregate, evaluated by the query engine
         } else if (checkReference(path, scope, true)) {
           checkTagArgument(n, path);
+          const most = MOST_ARGUMENTS[path.join(".")];
+          if (most !== undefined && argumentsOf(n).length > most) push("call-options", `${path.join(".")} with more than ${most} argument${most === 1 ? "" : "s"}`);
         }
         walkInner(callee, scope);
         for (let c = callee.nextSibling; c; c = c.nextSibling) if (c.name !== "Name" || c.prevSibling?.name !== ":") walk(c, scope);
@@ -630,7 +678,7 @@ export function checkExpression(body: string, allow: Allowlist): Reason[] {
 }
 
 /** The argument expressions of a call: `f "x"`, `f {…}` or `f(a, b)`. */
-function argumentsOf(call: SyntaxNode): SyntaxNode[] {
+export function argumentsOf(call: SyntaxNode): SyntaxNode[] {
   const last = call.lastChild!;
   if (last.name === "LiteralString" || last.name === "TableConstructor") return [last];
   // funcParams: "(" list<exp> ")" — the grammar inlines it, so the expressions are direct children after the callee.
@@ -654,7 +702,7 @@ function fieldsOf(clause: SyntaxNode): SyntaxNode[] {
 }
 
 /** Static dotted path of a callee, or a path containing "<dynamic>" when it cannot be known statically. */
-function calleePath(n: SyntaxNode, src: string): string[] {
+export function calleePath(n: SyntaxNode, src: string): string[] {
   switch (n.name) {
     case "Name":
       return [src.slice(n.from, n.to)];
@@ -689,7 +737,7 @@ function isReference(n: SyntaxNode): boolean {
   return !["AttName", "FuncName", "Label", "Goto", "ForNumeric", "NameList", "ArgList"].includes(p.name);
 }
 
-function lineIndex(source: string) {
+export function lineIndex(source: string) {
   const starts = [0];
   for (let i = 0; i < source.length; i++) if (source[i] === "\n") starts.push(i + 1);
   return (pos: number) => {

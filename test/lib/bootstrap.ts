@@ -13,7 +13,8 @@ import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
 import { majorOf } from "../../src/sb.ts";
 import { client } from "./sb.ts";
-import { configPage } from "./transform.ts";
+import { configPage, escapePage } from "./transform.ts";
+import { ESCAPE_PAGE } from "../../src/escape.ts";
 import { buildLibrary, LIBRARY_PAGE } from "../../scripts/build-library.ts";
 import { DEFAULT_ADMIN_PASSWORD, DEFAULT_URL, DEFAULT_USER_PASSWORD, SEED_DIR, STATE_DIR, SPACES, USERS, SCAN_USER } from "./env.ts";
 
@@ -86,6 +87,14 @@ export async function bootstrap(opts: BootstrapOptions = {}) {
     }
   }
 
+  // gamma keeps a revision history, which the server's check on change compares with (src/changes.ts); the others do not.
+  for (const [id, space] of Object.entries(spaceList ?? {})) {
+    const mode = (space as { revisions?: string }).revisions;
+    if (space.name === SPACES.gamma && mode !== undefined && mode !== "managed") {
+      expect(`revision history of ${space.name}`, await sb.admin.api(admin, "PATCH", `/admin/spaces/${id}`, { revisions: "managed" }));
+    }
+  }
+
   const tokens: Record<string, string> = {};
   for (const user of ["admin", ...USERS, SCAN_USER]) {
     const file = join(stateDir, `${user}.token`);
@@ -122,6 +131,8 @@ export async function bootstrap(opts: BootstrapOptions = {}) {
     // On SilverBullet 3 a root CONFIG would be an ordinary page that holds code, a finding of the server's scan.
     if (v3) await sb.remove(tokens.admin, space, "CONFIG.md");
     expect(`configuration of ${space}`, await sb.write(tokens.admin, space, v3 ? "Library/Config.md" : "CONFIG.md", configPage("shipped")), [200, 201, 204]);
+    // The index-time transform of SilverBullet 3 (docs/security.md, section 10), as the operator installs it.
+    if (v3) expect(`index escape in ${space}`, await sb.write(tokens.admin, space, `${ESCAPE_PAGE}.md`, escapePage()), [200, 201, 204]);
     // SilverBullet's stock index page calls config.get and widgets.*; a space with a seeded index is kept clean for the server's scan.
     const index = join(seedRoot, space, "index.md");
     if (existsSync(index)) expect(`index of ${space}`, await sb.write(tokens.admin, space, "index.md", readFileSync(index)), [200, 201, 204]);

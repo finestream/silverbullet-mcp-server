@@ -4,7 +4,7 @@
 
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { loadConfig, validateFileTypes, WatchedFile, DEFAULT_FILE_TYPES, type Config } from "./config.ts";
+import { loadConfig, validateFileTypes, WatchedFile, DEFAULT_CHECK_TIMEOUT, DEFAULT_FILE_TYPES, DEFAULT_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_NO_HISTORY, MAX_SHIPPED_CHECK_INTERVAL, type Config } from "./config.ts";
 import { parseCredentials, sha256hex, type Credentials } from "./credentials.ts";
 import { compileAccessList, parseAccessList, rendersWithDenials, type AccessList, type Subject } from "./access.ts";
 import { compileAllowlist, parseAllowlist, validateAllowlist, SHIPPED_ALLOWLIST, type Allowlist } from "./filter/allowlist.ts";
@@ -16,6 +16,7 @@ import { accessOr, bearerOrOAuth, createHttpServer, staticBearerAuth } from "./s
 import { OAuthVerifier } from "./oauth.ts";
 import { CfAccessVerifier } from "./cf-access.ts";
 import { Renderer } from "./render.ts";
+import { Changes } from "./changes.ts";
 
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 
@@ -71,8 +72,9 @@ export function buildApp(config: Config) {
   });
 
   const renderer = new Renderer({ sb, state, config, log });
+  const changes = new Changes({ scanner, state, config, log });
 
-  return { config, state, sb, credentials, accessList, allowlist, allowedFiles, scanner, renderer, refresh, files, version };
+  return { config, state, sb, credentials, accessList, allowlist, allowedFiles, scanner, renderer, changes, refresh, files, version };
 }
 
 /** The users of the credentials file as the access list sees them. */
@@ -90,8 +92,14 @@ function relaxedSettings(config: Config, allow: Allowlist | null, acl: AccessLis
   }
   const extraTypes = config.fileTypes.filter((t) => !DEFAULT_FILE_TYPES.includes(t));
   if (extraTypes.length) out.push(`file types beyond .md: ${extraTypes.join(", ")}`);
-  if (config.scanInterval === 0) out.push("no scheduled scan (MCP_SCAN_INTERVAL=0): findings are seen at start and on SIGHUP only");
+  if (config.scanInterval === 0) out.push("no scheduled full scan (MCP_SCAN_INTERVAL=0): a change that the check on change does not see is found at start, after a configuration change and on SIGHUP only");
+  else if (config.scanInterval > DEFAULT_SCAN_INTERVAL) out.push(`full scan every ${Math.round(config.scanInterval / 60000)} min (MCP_SCAN_INTERVAL), above the shipped ${DEFAULT_SCAN_INTERVAL / 60000} min`);
+  if (config.scanIntervalNoHistory === 0 || config.scanIntervalNoHistory > DEFAULT_SCAN_INTERVAL_NO_HISTORY) out.push(`full scan of a space without revision history ${config.scanIntervalNoHistory === 0 ? "at the general interval only" : `every ${Math.round(config.scanIntervalNoHistory / 60000)} min`} (MCP_SCAN_INTERVAL_NO_HISTORY), above the shipped ${DEFAULT_SCAN_INTERVAL_NO_HISTORY / 60000} min`);
+  if (config.checkInterval === 0) out.push("no scheduled check on change (MCP_CHECK_INTERVAL=0): pages changed outside the server are checked before a render and by the full scan only");
+  else if (config.checkInterval > MAX_SHIPPED_CHECK_INTERVAL) out.push(`check on change every ${Math.round(config.checkInterval / 1000)} s (MCP_CHECK_INTERVAL), above ${MAX_SHIPPED_CHECK_INTERVAL / 1000} s`);
+  if (config.declaredPlugs.size) out.push(`plugs declared by the operator (MCP_DECLARED_PLUGS), whose code widgets and syntax the filter takes as declared: ${[...config.declaredPlugs].map(([p, l]) => (l.length ? `${p} (code widgets: ${l.join(" ")})` : p)).join(", ")}`);
   if (config.scanMode === "quarantine") out.push("scan in quarantine mode: the scan edits pages that hold code");
+  if (config.checkTimeout > DEFAULT_CHECK_TIMEOUT) out.push(`check time limit of ${config.checkTimeout / 1000} s (MCP_CHECK_TIMEOUT), above the shipped ${DEFAULT_CHECK_TIMEOUT / 1000} s: every write, scan and render waits longer for a slow page`);
   if (acl) {
     for (const e of acl.entries) {
       if (e.path === "Library/" || e.path.startsWith("Library/") || e.path === "CONFIG" || e.path === "SETTINGS") {
@@ -106,7 +114,7 @@ function relaxedSettings(config: Config, allow: Allowlist | null, acl: AccessLis
 async function serve(config: Config) {
   const app = buildApp(config);
   const { state } = app;
-  log.info("start", { version, sbUrl: config.sbUrl, port: config.port, scanMode: config.scanMode, scanInterval: config.scanInterval, scanUser: config.scanUser, fileTypes: config.fileTypes, renderParallel: config.renderParallel, renderTimeout: config.renderTimeout, indexWait: config.indexWait });
+  log.info("start", { version, sbUrl: config.sbUrl, port: config.port, scanMode: config.scanMode, scanInterval: config.scanInterval, scanIntervalNoHistory: config.scanIntervalNoHistory, checkInterval: config.checkInterval, scanUser: config.scanUser, fileTypes: config.fileTypes, renderParallel: config.renderParallel, renderTimeout: config.renderTimeout, indexWait: config.indexWait, checkTimeout: config.checkTimeout });
   for (const r of state.relaxed) log.warn("config.relaxed", { setting: r });
   for (const f of app.files) f.watch();
 
@@ -123,7 +131,7 @@ async function serve(config: Config) {
     auth: cfAccess ? accessOr(credentials, cfAccess, config.scanUser, bearers, log) : bearers,
     oauth,
     cfAccess: cfAccess !== null,
-    context: (user) => ({ user, sb: app.sb, acl: app.accessList.value!, subjects: subjectsOf(app.credentials.value), allow: app.allowlist.value ?? compileAllowlist([]), config, state, log, renderer: app.renderer }),
+    context: (user) => ({ user, sb: app.sb, acl: app.accessList.value!, subjects: subjectsOf(app.credentials.value), allow: app.allowlist.value ?? compileAllowlist([]), config, state, log, renderer: app.renderer, changes: app.changes }),
     state,
     log,
     rateLimit: config.rateLimit,
@@ -135,21 +143,22 @@ async function serve(config: Config) {
     log.info("listening", { port: typeof address === "object" && address ? address.port : config.port });
   });
 
-  let timer: NodeJS.Timeout | null = null;
-  if (config.scanInterval > 0) {
-    timer = setInterval(() => {
-      if (!state.scanning) void app.scanner.run().catch((e) => log.error("scan.failed", { error: (e as Error).message }));
-    }, config.scanInterval);
-  }
+  // The tools ask for the roots to be read again when the pages they were read from changed (State.currentVariableContext).
+  state.requestScan = (space) => {
+    void app.scanner.rereadRoots(space).catch((e) => log.error("scan.roots.failed", { space, error: (e as Error).message }));
+  };
+  // The check on change and the schedule of the full scan (src/changes.ts); a changed configuration file asks for a full scan.
+  app.changes.start();
+  for (const f of app.files) f.onChange(() => app.changes.fullScan());
   process.on("SIGHUP", () => {
     log.info("sighup");
     for (const f of app.files) f.load();
     app.refresh();
-    if (!state.scanning) void app.scanner.run().catch((e) => log.error("scan.failed", { error: (e as Error).message }));
+    app.changes.fullScan();
   });
   const shutdown = () => {
     log.info("stop");
-    if (timer) clearInterval(timer);
+    app.changes.stop();
     for (const f of app.files) f.close();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
@@ -164,18 +173,19 @@ async function scanOnce(config: Config) {
   for (const r of state.relaxed) log.warn("config.relaxed", { setting: r });
   const summary = await app.scanner.run();
   const lines: string[] = [];
-  lines.push(`Scan of ${summary.spaces.length} space(s) in ${summary.ms} ms: ${summary.findings} finding(s), ${summary.files} file(s) that are not pages.`);
+  lines.push(`Scan of ${summary.spaces.length} space(s) in ${summary.ms} ms: ${summary.findings} finding(s), ${summary.blocking} of them blocking rendering, ${summary.files} file(s) that are not pages.`);
   for (const s of state.spaces.values()) {
     lines.push(`- ${s.space}: ${s.guarded ? `guarded, transform ${s.transform}, ${s.findings.length} finding(s), ${s.files.length} non-page file(s)` : `NOT guarded: ${s.unguardedReason}`}`);
-    for (const f of s.findings) lines.push(`    ${f.page}:${f.line} ${f.rule}: ${f.detail}`);
+    for (const f of s.findings) lines.push(`    ${f.page}:${f.line} ${f.rule}: ${f.detail}${f.scope === "page" ? " (left out of renders, does not block rendering)" : ""}`);
     for (const f of s.files) lines.push(`    file ${f.file} (${f.contentType})`);
   }
   const refusal = state.globalRefusal();
   if (refusal) lines.push(refusal);
   console.error(lines.join("\n"));
-  // 2: the server could not serve at all; 1: the scan found something; 0: clean.
+  // 2: the server could not serve at all; 1: the scan found something that blocks rendering or
+  // serving; 0: nothing does (findings left out of renders, which do not block, are listed but leave it 0).
   if (refusal || !state.credentials.ok) process.exit(2);
-  const found = summary.findings + summary.files + summary.unguarded.length + summary.missingTransform.length;
+  const found = summary.blocking + summary.files + summary.unguarded.length + summary.missingTransform.length;
   process.exit(found > 0 ? 1 : 0);
 }
 

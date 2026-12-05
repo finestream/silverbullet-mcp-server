@@ -20,7 +20,7 @@ name: ${COMPOSE_PROJECT_NAME:-sbmcp-test}
 
 services:
   setup:
-    image: ${SB_IMAGE:-ghcr.io/silverbulletmd/silverbullet:latest}
+    image: ${SB_IMAGE:-ghcr.io/silverbulletmd/silverbullet:3.0.0}
     entrypoint: ["/bin/bash", "-c"]
     command:
       - test -f /data/users.json || /silverbullet setup /data --admin "admin:$$SB_ADMIN_PASSWORD"
@@ -30,7 +30,7 @@ services:
       - sbdata:/data
 
   silverbullet:
-    image: ${SB_IMAGE:-ghcr.io/silverbulletmd/silverbullet:latest}
+    image: ${SB_IMAGE:-ghcr.io/silverbulletmd/silverbullet:3.0.0}
     depends_on:
       setup:
         condition: service_completed_successfully

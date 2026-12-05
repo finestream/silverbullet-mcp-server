@@ -38,7 +38,7 @@ test("the report page is a path: written in every guarded space, skipped as a pa
   const first: Record<string, string> = {};
   for (const space of SPACES) {
     first[space] = (await sb.read(T.admin, space, REPORT)).text;
-    assert.match(first[space], /^# Space\/Report\n/, `the scan wrote the page at the path in ${space}`);
+    assert.match(first[space], /^---\nmcpIndexProbe: "\$"\n---\n# Space\/Report\n/, `the scan wrote the page at the path in ${space}`);
     assert.match(first[space], /\* Serving: yes/);
   }
   await server.rescan(); // the report now exists and is listed with the other files

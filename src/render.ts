@@ -9,18 +9,22 @@
 // confirmed them; after a bounded wait the fallback is `system.reboot()` on
 // that runtime, which re-indexes the space. The render script shadows the
 // writing functions of `space` for the call; that is best-effort, documented
-// as such: what makes rendering safe is that pages hold no code. What a
-// render loaded is read from the browser's resource timing (the render check
-// of docs/security.md, section 12): every file the client fetched from the
-// space while the page was expanded or shown, judged against the caller's
-// `r` rights before anything is returned.
+// as such: what makes rendering safe is that pages hold no code. While a
+// render leaves anything out, the guard of the render lets the client read
+// no page but those checked before it (`Guard`). What a render loaded is read
+// from the browser's resource timing (the render check of docs/security.md,
+// section 12): every file the client fetched from the space while the page
+// was expanded or shown, judged against the caller's `r` rights before
+// anything is returned.
 
-import { RuntimeError, type SilverBullet } from "./sb.ts";
+import { majorOf, RuntimeError, type SilverBullet } from "./sb.ts";
 import type { Credential } from "./credentials.ts";
 import type { State, RuntimeInfo } from "./state.ts";
 import type { Config } from "./config.ts";
 import type { Log } from "./log.ts";
 import type { RowRules } from "./access.ts";
+import { VerdictCache } from "./follow.ts";
+import { randomUUID } from "node:crypto";
 
 export type RenderDeps = { sb: SilverBullet; state: State; config: Config; log: Log };
 
@@ -46,21 +50,108 @@ export function luaString(s: string): string {
  * there is no service worker and no page cache (a second navigation fetches again); navigating
  * to the page already shown re-fetches the page but not its transclusions, so a screenshot
  * leaves the page first; fetches of a page one leaves can land after the navigation returned,
- * so the runtime is parked on a blank page between screenshots.
+ * so the runtime is parked on a blank page between screenshots. The browser can add an entry long
+ * after its fetch ended (measured on 3.0.0: a 404 whose body the client never reads, about 30 s
+ * later), so a cleared record still receives fetches that ended before it was cleared; the read
+ * leaves out the entries that ended before the record began. A fetch still under way then counts.
  */
 export const LOADS_BUFFER = 5000;
 /** A page that does not exist, shown between screenshots; SilverBullet creates nothing for it (measured on 2.12.1). */
 export const BLANK_PAGE = "_sbmcp/blank";
-const LOADS_BEGIN_JS = `(() => { const p = performance; p.setResourceTimingBufferSize(${LOADS_BUFFER}); p.clearResourceTimings(); window.__sbmcpFull = false; p.onresourcetimingbufferfull = () => { window.__sbmcpFull = true; }; return true; })()`;
-const LOADS_READ_JS = `(() => { const es = performance.getEntriesByType("resource"); return JSON.stringify({full: window.__sbmcpFull === true, urls: es.map((e) => e.name), initiators: es.map((e) => e.initiatorType)}); })()`;
+const LOADS_BEGIN_JS = `(() => { const p = performance; p.setResourceTimingBufferSize(${LOADS_BUFFER}); p.clearResourceTimings(); window.__sbmcpSince = p.now(); window.__sbmcpFull = false; p.onresourcetimingbufferfull = () => { window.__sbmcpFull = true; }; return true; })()`;
+const LOADS_READ_JS = `(() => { const since = window.__sbmcpSince ?? 0; const es = performance.getEntriesByType("resource").filter((e) => e.startTime + e.duration >= since); return JSON.stringify({full: window.__sbmcpFull === true, urls: es.map((e) => e.name), initiators: es.map((e) => e.initiatorType), blocked: (window.__sbmcpBlocked || []).filter((b, i) => ((window.__sbmcpBlockedAt || [])[i] ?? 0) >= since), read: window.__sbmcpRead || null}); })()`;
 const LOADS_BEGIN = `js.window.eval(${luaString(LOADS_BEGIN_JS)})`;
 const LOADS_READ = `js.window.eval(${luaString(LOADS_READ_JS)})`;
 
 /**
+ * The guard of a render (docs/security.md, section 12): while a render or screenshot runs, the
+ * client's reads of the space's pages go through it. `block`: pages it may not read (compared
+ * without case); `only`, when set: the pages it may read, every other page is refused. A refused
+ * read rejects as a network error does and is recorded; the client's meta reads (`X-Get-Meta`),
+ * which return no content, and files that are not pages pass. The client of both releases reads
+ * the space with the window's `fetch`, looked up at each call (the release checks hold it to that).
+ * Every read of a file of the space that passes is recorded with the revision of its answer (the
+ * header the server reads it from too, sb.ts), with a guard or without one (`Loads.read`).
+ */
+export type Guard = { block: string[]; only: string[] | null };
+
+/**
+ * Installs the guard of the call `token` in the runtime's window, after removing one an interrupted
+ * call left behind. With no guard, the wrapper only records what is read. What it records goes to
+ * arrays of its own, which `window.__sbmcpBlocked` and `window.__sbmcpRead` name until the next call
+ * begins: a read of an interrupted call that ends later is not recorded as the next call's.
+ */
+export function guardBeginJs(space: string, guard: Guard | null, token = ""): string {
+  return `(() => {
+  const W = window;
+  if (W.__sbmcpFetch) { W.fetch = W.__sbmcpFetch; W.__sbmcpFetch = undefined; }
+  const blocked = [];
+  const blockedAt = [];
+  const read = [];
+  W.__sbmcpBlocked = blocked;
+  W.__sbmcpBlockedAt = blockedAt;
+  W.__sbmcpRead = read;
+  const g = ${JSON.stringify(guard)};
+  const orig = W.fetch;
+  const prefix = ${JSON.stringify(`/${space}/.fs/`)};
+  const block = new Set(g ? g.block.map((p) => p.toLowerCase()) : []);
+  const only = !g || g.only === null ? null : new Set(g.only);
+  W.__sbmcpFetch = orig;
+  const wrapper = function (input, init) {
+    let refused = null;
+    let path = null;
+    try {
+      const req = input instanceof Request ? input : null;
+      const url = new URL(req ? req.url : String(input), W.location.href);
+      const method = String((init && init.method) || (req ? req.method : "GET")).toUpperCase();
+      const headers = new Headers((init && init.headers) || (req ? req.headers : undefined));
+      if (url.origin === W.location.origin && url.pathname.startsWith(prefix) && method === "GET" && !headers.has("X-Get-Meta")) {
+        try { path = decodeURIComponent(url.pathname.slice(prefix.length)); } catch (e) { refused = url.pathname; }
+        if (path !== null && path.toLowerCase().endsWith(".md") && (block.has(path.toLowerCase()) || (only !== null && !only.has(path)))) refused = path;
+      }
+    } catch (e) {
+      refused = String(input);
+    }
+    if (refused !== null) {
+      blocked.push(refused);
+      blockedAt.push(performance.now());
+      return Promise.reject(new TypeError("sbmcp: not read during this render"));
+    }
+    const answer = orig.apply(this, arguments);
+    if (path === null) return answer;
+    return Promise.resolve(answer).then((resp) => {
+      let etag = null;
+      try { etag = resp && resp.ok ? (resp.headers.get("X-SilverBullet-Revision") ?? resp.headers.get("ETag")) : null; } catch (e) { etag = "?"; }
+      read.push([path, resp && resp.ok ? etag : null]);
+      return resp;
+    });
+  };
+  wrapper.__sbmcpToken = ${JSON.stringify(token)};
+  W.fetch = wrapper;
+  return true;
+})()`;
+}
+
+/**
+ * Removes the guard of the call `token`: the window's own `fetch` again, only while the window's
+ * `fetch` is still that call's wrapper (a call that ran past its deadline does not remove the guard
+ * of the call after it). With `token` null, whatever guard is installed.
+ */
+export function guardEndJs(token: string | null): string {
+  const mine = token === null ? "true" : `W.fetch && W.fetch.__sbmcpToken === ${JSON.stringify(token)}`;
+  return `(() => { const W = window; if (W.__sbmcpFetch && (${mine})) { W.fetch = W.__sbmcpFetch; W.__sbmcpFetch = undefined; return true; } return false; })()`;
+}
+const guardEnd = (token: string | null) => `js.window.eval(${luaString(guardEndJs(token))})`;
+
+/**
  * What a render loaded: the files of the space the client fetched, in order and without repeats, and whether the browser dropped entries.
  * `presented`: those of them that the document fetched to show them (a stylesheet, a font, an image), not the client's own reads (`fetch`).
+ * `blocked`: the reads the guard refused since the record began, as paths of the space. `read`: the reads of files of the
+ * space that passed and were answered, with the revision of the answer (null for none, or for an
+ * answer that was no success); absent when the window recorded none (no guard was installed).
+ * `readMalformed`: an entry of that record was not a path with a revision, or its revision could not be read.
  */
-export type Loads = { files: string[]; full: boolean; entries: number; presented?: string[] };
+export type Loads = { files: string[]; full: boolean; entries: number; presented?: string[]; blocked?: string[]; read?: Array<{ file: string; etag: string | null }>; readMalformed?: boolean };
 
 /** Resource-timing initiators of the client's own reads; every other initiator is the document fetching something it shows. */
 const CLIENT_READS = new Set(["fetch", "xmlhttprequest", "beacon"]);
@@ -87,10 +178,24 @@ export function loadedPath(url: string, space: string): string | null {
 /** The loads as the read script returns them (a JSON string) turned into paths of the space. */
 export function parseLoads(raw: unknown, space: string): Loads {
   if (typeof raw !== "string") throw new Error("the runtime returned no resource timing");
-  const json = JSON.parse(raw) as { full?: unknown; urls?: unknown; initiators?: unknown };
+  const json = JSON.parse(raw) as { full?: unknown; urls?: unknown; initiators?: unknown; blocked?: unknown; read?: unknown };
   const urls = Array.isArray(json.urls) ? json.urls.filter((u): u is string => typeof u === "string") : [];
   const files = [...new Set(urls.map((u) => loadedPath(u, space)).filter((p): p is string => p !== null))];
-  const out: Loads = { files, full: json.full === true, entries: urls.length };
+  const blocked = Array.isArray(json.blocked) ? [...new Set(json.blocked.map(String))] : [];
+  const out: Loads = { files, full: json.full === true, entries: urls.length, blocked };
+  if (Array.isArray(json.read)) {
+    const read: Array<{ file: string; etag: string | null }> = [];
+    let malformed = false;
+    for (const r of json.read) {
+      if (!Array.isArray(r) || r.length !== 2 || typeof r[0] !== "string" || (r[1] !== null && typeof r[1] !== "string") || r[1] === "?") malformed = true;
+      else read.push({ file: r[0], etag: r[1] });
+    }
+    out.read = read;
+    if (malformed) out.readMalformed = true;
+  } else if (json.read !== undefined && json.read !== null) {
+    out.read = [];
+    out.readMalformed = true;
+  }
   const initiators = json.initiators;
   if (Array.isArray(initiators) && initiators.length === urls.length) {
     const presented = urls.filter((u, i) => !CLIENT_READS.has(String(initiators[i]))).map((u) => loadedPath(u, space));
@@ -119,6 +224,12 @@ export function judgeLoads(loads: Loads, file: string, mayRead: (file: string) =
 
 /** Called with what a render loaded before anything is returned; throws to refuse. */
 export type VerifyLoads = (loads: Loads) => void;
+
+/** The warning of a render whose guard refused reads of pages not checked before it (counted: the caller may not be allowed to read them). */
+export function blockedWarning(loads: Loads): string[] {
+  const n = loads.blocked?.length ?? 0;
+  return n ? [`The render tried to read ${n} page(s) that were not checked before it; they were not read, so what they would have shown is missing.`] : [];
+}
 
 /**
  * Files a screenshot shows without their being page content (docs/security.md, section 12): a
@@ -446,7 +557,10 @@ const WRITING_FUNCTIONS = ["writePage", "deletePage", "writeFile", "deleteFile",
  * Shadows the writing functions once (idempotent: a shadow left behind by an interrupted call is
  * not saved as the original). Globals are written through `_G`: in SilverBullet's Lua an
  * assignment to a bare name inside a function lands in a function-local environment that the
- * directives of the page do not see (measured on 2.12.1).
+ * directives of the page do not see (measured on 2.12.1). The call that installs the shadow and the
+ * row filter writes its token to `_G.__sbmcp_token`; `sbmcp_restore(token)` restores only while the
+ * token is still that call's (a call that ran past its deadline leaves the next call's in place;
+ * the next call's own begin and restore deal with what it left), `sbmcp_restore()` whatever is there.
  */
 const SHADOW = `
 local function sbmcp_shadow()
@@ -459,7 +573,9 @@ local function sbmcp_shadow()
     _G.__sbmcp_saved = saved
   end
 end
-local function sbmcp_restore()
+local function sbmcp_restore(token)
+  if token ~= nil and _G.__sbmcp_token ~= token then return false end
+  _G.__sbmcp_token = nil
   if _G.__sbmcp_saved ~= nil then
     for f, fn in pairs(_G.__sbmcp_saved) do space[f] = fn end
     _G.__sbmcp_saved = nil
@@ -469,6 +585,7 @@ local function sbmcp_restore()
     _G.__sbmcp_index_saved = nil
   end
   _G.__sbmcp_rules = nil
+  return true
 end`;
 
 /**
@@ -480,7 +597,7 @@ export const ROW_FUNCTIONS = ["pages", "contentPages", "libraryPages", "metaPage
 /** Functions that return one object: `nil`, or a miss, when its page is denied. `resolveAnchor` reads the index on its own, past the shim of `tag`. */
 export const OBJECT_FUNCTIONS = ["getObjectByRef", "resolveAnchor"];
 /** Functions that return no page data (schemas, definitions, a boolean, the parse of a given text): not filtered. */
-export const NO_PAGE_DATA = ["describeSchema", "tagSchema", "aggregates", "isAvailable", "extractFrontmatter"];
+export const NO_PAGE_DATA = ["describeSchema", "tagSchema", "aggregates", "isAvailable"];
 
 /**
  * The row filter: replaces the functions above with shims that keep only rows whose page the
@@ -602,19 +719,55 @@ export function rowRulesLua(rules: RowRules | null, page: string): string {
 }
 
 /**
+ * A Lua expression whose value is `text`. The text travels as base64 of its UTF-8 and is decoded in
+ * the runtime's window, as `jsEval` does, so that a page arrives intact whatever brackets it holds.
+ */
+export function luaText(text: string): string {
+  const b64 = Buffer.from(text, "utf8").toString("base64");
+  return `js.window.eval(${luaString(`new TextDecoder().decode(Uint8Array.from(atob("${b64}"), (c) => c.charCodeAt(0)))`)})`;
+}
+
+/** The error a render or screenshot raises when the space indexes every paragraph (`PARAGRAPHS_PROBE`). */
+export const PARAGRAPHS_INDEXED = "sbmcp: every paragraph is indexed";
+
+/**
+ * Leaving text out requires that the space does not index every paragraph (`index.paragraph.all`): a
+ * render or screenshot is refused when it is on, and when the setting cannot be read.
+ */
+const PARAGRAPHS_PROBE = `do
+  local cfgOk, all = pcall(config.get, "index.paragraph.all", false)
+  if not cfgOk or all then error(${luaString(PARAGRAPHS_INDEXED)}) end
+end`;
+
+/**
+ * What a render is given beside the page: the text to expand instead of the stored one, whether the
+ * paragraph probe runs, and the guard. On SilverBullet 3 the client keeps a page's variables until it
+ * notices a change of the page; a render may use a value up to about 0.4 s old, from a version that
+ * passed the check (docs/security.md, section 12).
+ */
+export type RenderInput = { text?: string; probeParagraphs?: boolean; guard?: Guard | null };
+
+/**
  * The render script of the spike: `markdown.expandMarkdown` of the page's source, with the
  * writing functions shadowed. `expandMarkdown(text, {pageName})` is tried first (3.0); when the
  * instance ignores it, `_CTX` is set by hand around the call (2.12.1 sets
- * none inside `expandMarkdown`), which is why calls on one runtime are serialised.
+ * none inside `expandMarkdown`), which is why calls on one runtime are serialised. With `text`,
+ * that text is expanded instead of the stored one, which is still read, so that the render check
+ * sees the page's own read: the server hands over the page with what it leaves out replaced by a fixed text (tools.ts).
  */
-export function renderScript(page: string, rules: RowRules | null = null): string {
+export function renderScript(space: string, page: string, rules: RowRules | null = null, input: RenderInput = {}, token: string = callToken()): string {
   return `${SHADOW}${ROW_FILTER}
 local name = ${luaString(page)}
+local token = ${luaString(token)}
 sbmcp_shadow()
 sbmcp_rows(${rowRulesLua(rules, page)})
+_G.__sbmcp_token = token
+js.window.eval(${luaString(guardBeginJs(space, input.guard ?? null, token))})
 ${LOADS_BEGIN}
 local ok, result = pcall(function()
+  ${input.probeParagraphs ? PARAGRAPHS_PROBE : ""}
   local text = space.readPage(name)
+  ${input.text !== undefined ? `text = ${luaText(input.text)}` : ""}
   local probeOk, probe = pcall(markdown.expandMarkdown, "\${_CTX.currentPage.name}", {pageName = name})
   if probeOk and type(probe) == "string" and string.find(probe, name, 1, true) ~= nil then
     return {markdown = markdown.expandMarkdown(text, {pageName = name}), shim = false}
@@ -627,7 +780,8 @@ local ok, result = pcall(function()
   return {markdown = md, shim = true}
 end)
 local loads = ${LOADS_READ}
-sbmcp_restore()
+${guardEnd(token)}
+sbmcp_restore(token)
 if not ok then error(result) end
 result.loads = loads
 return result`;
@@ -639,10 +793,13 @@ return result`;
  * follows as a separate request. Widgets that query the index while the page is shown (Linked
  * Mentions) go through the row filter, which stays until `RESTORE_SCRIPT`.
  */
-export function navigateScript(page: string, rules: RowRules | null = null): string {
-  return `${SHADOW}${ROW_FILTER}
+export function navigateScript(space: string, page: string, rules: RowRules | null = null, input: Omit<RenderInput, "text"> = {}, token: string = callToken()): string {
+  return `${input.probeParagraphs ? PARAGRAPHS_PROBE : ""}
+${SHADOW}${ROW_FILTER}
 sbmcp_shadow()
 sbmcp_rows(${rowRulesLua(rules, page)})
+_G.__sbmcp_token = ${luaString(token)}
+js.window.eval(${luaString(guardBeginJs(space, input.guard ?? null, token))})
 ${LOADS_BEGIN}
 editor.navigate(${luaString(page)})
 return editor.getCurrentPage()`;
@@ -654,12 +811,24 @@ return editor.getCurrentPage()`;
 export const CURRENT_PAGE_SCRIPT = `return editor.getCurrentPage()`;
 /** The current page and what the client has loaded since the timing began. */
 export const LOADS_SCRIPT = `return {page = editor.getCurrentPage(), loads = ${LOADS_READ}}`;
-/** Undoes the redactions of a screenshot, restores the writing functions and the index, and parks the runtime on the blank page. */
-export const RESTORE_SCRIPT = `${SHADOW}
+/**
+ * Undoes the redactions of a screenshot, removes the guard, restores the writing functions and the
+ * index, and parks the runtime on the blank page. With the token of a call, the guard, the writing
+ * functions and the index are restored only while they are still that call's; with null, whatever
+ * is installed (`RESTORE_SCRIPT`).
+ */
+export function restoreScript(token: string | null): string {
+  return `${SHADOW}
 pcall(function() ${jsEval(UNDO_JS)} end)
-sbmcp_restore()
+pcall(function() ${guardEnd(token)} end)
+sbmcp_restore(${token === null ? "" : luaString(token)})
 editor.navigate(${luaString(BLANK_PAGE)})
 return true`;
+}
+export const RESTORE_SCRIPT = restoreScript(null);
+
+/** A token for one call on a runtime (`renderScript`, `navigateScript`, `restoreScript`). */
+export const callToken = (): string => randomUUID();
 
 /**
  * Which of the pages are not current in the runtime's index: the page object's `lastModified`
@@ -685,6 +854,33 @@ return {count = #stale, pages = stale}`;
 
 export const REBOOT_SCRIPT = `system.reboot()
 return true`;
+
+/** The frontmatter key of the report page that holds `$` (src/scan.ts), and what the index must give back for it. */
+export const INDEX_PROBE_KEY = "mcpIndexProbe";
+export const ESCAPED_PROBE = "&#36;";
+/** How long a failed check of a runtime's index waits before it is tried again (`Renderer.ensureEscape`). */
+export const ESCAPE_RETRY_MS = 5 * 60_000;
+
+/** Rebuilds the client's index with the documented command; it returns when the index is complete. */
+export const REINDEX_SCRIPT = `editor.invokeCommand("Space: Reindex")
+index.awaitPendingChanges()
+return true`;
+
+/** What the index holds for the report page's probe value, and what the indexing pipeline makes of a `$` now. */
+export function escapeProbeScript(reportPage: string): string {
+  return `local name = ${luaString(reportPage)}
+local o = index.getObjectByRef(name, "page", name)
+local indexed = nil
+if o ~= nil then indexed = o.${INDEX_PROBE_KEY} end
+local preview = nil
+local ok, out = pcall(index.previewProcessedObjects, "sbmcp/probe", {{ref = "sbmcp/probe@1", tag = "data", page = "sbmcp/probe", value = "$"}})
+if ok and type(out) == "table" then
+  for _, p in ipairs(out) do
+    if type(p) == "table" and type(p.object) == "table" and p.object.ref == "sbmcp/probe@1" then preview = p.object.value end
+  end
+end
+return {indexed = indexed, preview = preview}`;
+}
 
 /** Serialises jobs: each starts when the previous one has settled. */
 class Queue {
@@ -734,6 +930,15 @@ export type RenderResult = RenderOutcome & { markdown: string; shim: boolean; lo
 /** `redacted`: the denied fonts, stylesheets and images the screenshot was taken without (the render check). */
 export type ScreenshotResult = RenderOutcome & { png: Buffer; width: number; height: number; loaded: number; redacted: Redactions };
 
+/**
+ * What a render or screenshot is given on the runtime's turn (`Renderer.render`): the input of its
+ * script, its check of what was loaded, a check once it is done, and data for the caller.
+ */
+export type Prepared<I, V, W = object> = { input: I; verify: V; after?: () => Promise<void>; data?: W };
+/** What the server knows of the runtime a render runs on: whether its index is verified escaped (`Renderer.ensureEscape`). */
+export type RuntimeFacts = { indexEscaped: boolean };
+export type Prepare<I, V, W = object> = (deadline: number, runtime: RuntimeFacts) => Promise<Prepared<I, V, W>>;
+
 /** A runtime bound to one user, space and deadline. */
 type Handle = {
   lua(script: string): Promise<unknown>;
@@ -751,6 +956,8 @@ const SETTLE_CAP = 1500;
 
 export class Renderer {
   private readonly d: RenderDeps;
+  /** The verdicts of the pages renders follow, by revision (src/follow.ts). */
+  readonly verdicts = new VerdictCache();
   private readonly queues = new Map<string, Queue>();
   private readonly gate: Semaphore;
 
@@ -761,16 +968,21 @@ export class Renderer {
   }
 
   /**
-   * Renders the page; `verify` sees what the expansion loaded and refuses by throwing, before the
-   * Markdown is returned. `rows`: the rules of the row filter, null for none.
+   * Renders the page. `prepare` runs on the runtime's turn, after the index wait and within the
+   * deadline (given in ms since the epoch): it decides what is expanded (`RenderInput`), and returns
+   * `verify`, which sees what the expansion loaded and refuses by throwing, and `after`, which runs
+   * once the expansion is done and refuses by throwing too; both before the Markdown is returned.
+   * `rows`: the rules of the row filter, null for none.
    */
-  render(user: Credential, space: string, page: string, verify: VerifyLoads, rows: RowRules | null = null): Promise<RenderResult> {
-    return this.onRuntime(user, space, rows !== null, async (rt) => {
-      const r = (await rt.lua(renderScript(page, rows))) as { markdown?: unknown; shim?: unknown; loads?: unknown };
+  render<W extends object = object>(user: Credential, space: string, page: string, prepare: Prepare<RenderInput, VerifyLoads, W>, rows: RowRules | null = null): Promise<RenderResult & { prepared?: W }> {
+    return this.onRuntime(user, space, rows !== null, async (rt, deadline, facts) => {
+      const p = await prepare(deadline, facts);
+      const r = (await rt.lua(renderScript(space, page, rows, p.input, callToken()))) as { markdown?: unknown; shim?: unknown; loads?: unknown };
       if (!r || typeof r.markdown !== "string") throw new Error("the render script returned no Markdown");
       const loads = parseLoads(r.loads, space);
-      verify(loads);
-      return { markdown: r.markdown, shim: r.shim === true, loaded: loads.files.length };
+      p.verify(loads);
+      await p.after?.();
+      return { markdown: r.markdown, shim: r.shim === true, loaded: loads.files.length, warnings: blockedWarning(loads), prepared: p.data };
     });
   }
 
@@ -782,8 +994,11 @@ export class Renderer {
    * blank page before (when it shows anything else) and after, so that fetches of the page shown
    * before land outside the capture window; the redactions are undone afterwards.
    */
-  screenshot(user: Credential, space: string, page: string, opts: { selector?: string; fullPage?: boolean }, verify: VerifyScreen, rows: RowRules | null = null): Promise<ScreenshotResult> {
-    return this.onRuntime(user, space, rows !== null, async (rt) => {
+  screenshot(user: Credential, space: string, page: string, opts: { selector?: string; fullPage?: boolean }, prepare: Prepare<Omit<RenderInput, "text">, VerifyScreen>, rows: RowRules | null = null): Promise<ScreenshotResult> {
+    return this.onRuntime(user, space, rows !== null, async (rt, deadline, facts) => {
+      const p = await prepare(deadline, facts);
+      const verify = p.verify;
+      const token = callToken();
       try {
         // A screenshot interrupted before its restore leaves its redactions behind.
         await rt.lua(UNDO_SCRIPT);
@@ -791,7 +1006,7 @@ export class Renderer {
           await rt.lua(PARK_SCRIPT);
           await this.settle(rt, space, BLANK_PAGE);
         }
-        await rt.lua(navigateScript(page, rows));
+        await rt.lua(navigateScript(space, page, rows, p.input, token));
         await this.settle(rt, space, page);
         const redacted = new Set<string>();
         const done: Redactions = { font: [], style: [], image: [] };
@@ -812,10 +1027,11 @@ export class Renderer {
         // What landed or changed between the check and the capture is judged too; nothing may be left to redact.
         const after = await this.inspect(rt, space, redacted);
         verify(after, true);
-        return { png, width, height, loaded: after.loads.files.length, warnings: redactionWarnings(space, user.user, done, stylesOff), redacted: done };
+        await p.after?.();
+        return { png, width, height, loaded: after.loads.files.length, warnings: [...redactionWarnings(space, user.user, done, stylesOff), ...blockedWarning(after.loads)], redacted: done };
       } finally {
         // Past the deadline too, and never throwing: the result stands and the runtime gets its state back.
-        await rt.cleanup(RESTORE_SCRIPT);
+        await rt.cleanup(restoreScript(token));
         // Reads of the page just left land after the navigation returned; let them settle here, so that they
         // do not fall into the window of the next call on this runtime (a render-note does not park first).
         await Promise.resolve()
@@ -859,7 +1075,7 @@ export class Renderer {
    * cap, within the deadline, after the index wait for the pending writes of the space.
    * `rowFilter`: whether the call installs the row filter, for the log.
    */
-  private async onRuntime<T>(user: Credential, space: string, rowFilter: boolean, fn: (rt: Handle) => Promise<T>): Promise<T & RenderOutcome> {
+  private async onRuntime<T>(user: Credential, space: string, rowFilter: boolean, fn: (rt: Handle, deadline: number, facts: RuntimeFacts) => Promise<T>): Promise<T & RenderOutcome> {
     const { sb, state, config, log } = this.d;
     const key = `${user.user}/${space}`;
     const deadline = Date.now() + config.renderTimeout;
@@ -902,8 +1118,9 @@ export class Renderer {
         };
         const t1 = Date.now();
         const { warnings, rebooted } = await this.ensureIndex(handle, rt, space);
+        const indexEscaped = await this.ensureEscape(handle, rt, space);
         const indexWaitMs = Date.now() - t1;
-        const out = await fn(handle);
+        const out = await fn(handle, deadline, { indexEscaped });
         const own = (out as { warnings?: string[] }).warnings ?? [];
         log.info("render", { user: user.user, space, queuedMs, indexWaitMs, rebooted, rowFilter, loaded: (out as { loaded?: number }).loaded, ms: Date.now() - t0 });
         return { ...out, queuedMs, indexWaitMs, rebooted, warnings: [...warnings, ...own] };
@@ -931,6 +1148,8 @@ export class Renderer {
       log.warn("render.reboot", { user: info.user, space, stale });
       rebooted = true;
       info.reboots++;
+      // A reboot reloads the client's scripts: what the escape check verified of this runtime no longer holds.
+      info.escape = undefined;
       await rt.lua(REBOOT_SCRIPT);
       await this.waitForRuntime(rt);
       stale = await this.waitForIndex(rt, stale);
@@ -940,6 +1159,49 @@ export class Renderer {
     const warnings = stale.length ? [`The runtime's index does not yet hold the latest revision of ${stale.map((p) => `"${p}"`).join(", ")}${rebooted ? " (even after a reboot of the runtime)" : ""}; queries over these pages may be stale.`] : [];
     if (stale.length) log.warn("render.index.stale", { user: info.user, space, stale, rebooted });
     return { warnings, rebooted };
+  }
+
+  /**
+   * Whether this runtime's index is verified to hold `$` escaped (docs/security.md, sections 10 and 12),
+   * so that a finding in text other pages reach only through the index leaves just that passage out.
+   * Checked only on SilverBullet 3, and only while the space has such findings; once per runtime and
+   * state of the libraries (the fingerprint of the last scan), so again after the server starts and
+   * after a change in `Library/`. The check: the client reloads its configuration and scripts
+   * (`system.reboot()`, the documented *System: Reload*), rebuilds its index (`Space: Reindex`, by
+   * `editor.invokeCommand`), and then must give back escaped a value the scan stores in the report
+   * page's frontmatter (`INDEX_PROBE_KEY`), and escape a value it is handed through its indexing
+   * pipeline (`index.previewProcessedObjects`). A check that fails or cannot finish leaves the
+   * findings blocking, as before; it is tried again after `ESCAPE_RETRY_MS`.
+   */
+  private async ensureEscape(rt: Handle, info: RuntimeInfo, space: string): Promise<boolean> {
+    const { state, config, log } = this.d;
+    const s = state.spaces.get(space);
+    if (!s || majorOf(s.release) !== 3 || !state.hasIndexFindings(space)) return false;
+    const fingerprint = s.codeFingerprint;
+    if (fingerprint === null) return false;
+    const last = info.escape;
+    if (last && last.fingerprint === fingerprint && (last.ok || Date.now() - last.at.getTime() < ESCAPE_RETRY_MS)) {
+      if (!last.ok) s.escapeWhy = last.why;
+      return last.ok;
+    }
+    const t0 = Date.now();
+    let why = "";
+    try {
+      info.reboots++;
+      await rt.lua(REBOOT_SCRIPT);
+      await this.waitForRuntime(rt);
+      await rt.lua(REINDEX_SCRIPT);
+      const r = (await rt.lua(escapeProbeScript(config.reportPage))) as { indexed?: unknown; preview?: unknown } | null;
+      if (r?.indexed !== ESCAPED_PROBE) why = `the report page's probe value came back ${r?.indexed === undefined || r?.indexed === null ? "missing (the report page is written by the next scan)" : "unescaped"}`;
+      else if (r?.preview !== ESCAPED_PROBE) why = "the client's indexing does not escape a value it is handed";
+    } catch (e) {
+      why = `the check did not finish: ${(e as Error).message}`;
+    }
+    const ok = why === "";
+    info.escape = { fingerprint, ok, at: new Date(), why };
+    s.escapeWhy = ok ? "" : why;
+    log[ok ? "info" : "warn"]("render.escape", { user: info.user, space, ok, why, ms: Date.now() - t0 });
+    return ok;
   }
 
   /** Polls the index check until no page is stale or `indexWait` has passed; returns the pages still stale. */
