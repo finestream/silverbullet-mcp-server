@@ -27,7 +27,7 @@ export class Changes {
   /** Spaces a full scan is asked for (null: every space); run as soon as no scan runs. */
   private wanted: Set<string> | null | undefined = undefined;
   private timer: NodeJS.Timeout | null = null;
-  /** When a full scan of a space that has none yet was last asked for. */
+  /** When a full scan of a space was last asked for by the schedule. */
   private readonly tried = new Map<string, number>();
 
   constructor(d: { scanner: Scanner; state: State; config: Config; log: Log }) {
@@ -95,8 +95,9 @@ export class Changes {
     const due: string[] = [];
     for (const s of this.state.spaces.values()) {
       const interval = fullScanInterval(this.config, s);
-      // A space the scan does not reach is tried again at the same interval.
-      const last = s.lastScan?.getTime() ?? this.tried.get(s.space) ?? -Infinity;
+      // Due an interval after the last scan or the last try, whichever is newer: a scan that fails, or
+      // one that is still running, is tried again at the same interval, not on every tick.
+      const last = Math.max(s.lastScan?.getTime() ?? -Infinity, this.tried.get(s.space) ?? -Infinity);
       // A change in the libraries waits for a full scan: asked again until one ends.
       if (s.libraryPending !== null || (interval > 0 ? now - last >= interval : last === -Infinity)) {
         due.push(s.space);

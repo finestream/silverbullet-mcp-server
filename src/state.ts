@@ -42,6 +42,13 @@ export type PageRecord = {
   names: NameFinding[];
   /** The files the page's transclusions may stand for. */
   targets: string[];
+  /**
+   * The names its transclusions look up by the end of a path (`FileIndex.others`), and the key of what
+   * they found (`lookupKey`): a file added or removed that one of them may stand for gets the page checked
+   * again, though it did not change.
+   */
+  lookups?: string[];
+  lookupKey?: string;
   /** Whether it transcludes by position or line (src/filter/exotic.ts). */
   cuts: boolean;
   /** Whether its code was taken for code: judged again when a page turns out to cut it. */

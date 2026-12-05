@@ -409,7 +409,7 @@ export class Scanner {
     const hash = contentHash(read.body);
     const racy = f.lastModified > readAt - RACY_MS;
     const prev = s.pages.get(f.name);
-    if (prev && prev.hash === hash && prev.context === context && !(config.scanMode === "quarantine" && prev.findings.length)) {
+    if (prev && prev.hash === hash && prev.context === context && lookupsHold(prev, index) && !(config.scanMode === "quarantine" && prev.findings.length)) {
       return { record: { ...prev, lastModified: f.lastModified, size: f.size, racy }, reused: true, quarantined: false };
     }
     const source = read.body.toString("utf8");
@@ -423,20 +423,29 @@ export class Scanner {
     } catch (e) {
       if (!(e instanceof CheckTimeout)) throw e;
       // Undecidable within the limit: a finding on the whole page (line 0), never quarantined,
-      // since the neutralised page could not be checked either.
+      // since the neutralised page could not be checked either. A timeout may pass (a busy host): the
+      // record keeps no hash, so the next full scan checks the page again.
+      record.hash = "";
       record.findings.push({ page, line: 0, rule: TIMEOUT_RULE, detail: e.message, scope: "space" });
       log.warn("scan.timeout", { space, page, size: source.length });
       return { record, reused: false, quarantined: false };
     }
     // What the page transcludes, for the pages that render-note leaves out through a transclusion (state.ts).
     const targets = new Set<string>();
+    const lookups = new Set<string>();
     for (const t of verdict.transclusions) {
       for (const target of transclusionTargets(t.raw, page, t.image)) {
         targets.add(target.path);
-        if (target.lookup) for (const other of index.others(target.path)) targets.add(other);
+        if (!target.lookup) continue;
+        lookups.add(target.path);
+        for (const other of index.others(target.path)) targets.add(other);
       }
     }
     record.targets = [...targets];
+    if (lookups.size) {
+      record.lookups = [...lookups];
+      record.lookupKey = lookupKey(record.lookups, index);
+    }
     record.cuts = verdict.exotic.some((x) => x.id === "partial-transclusion");
     record.codeTaken = verdict.codeIsCode;
     if (verdict.ok) return { record, reused: false, quarantined: false };
@@ -480,20 +489,31 @@ export class Scanner {
     // The history first, then the listing: a change after the history was asked is in the listing, or in the next check.
     let full = false;
     let head: string | null = null;
-    const histLog = await sb.revisionLog(token, space);
-    if (histLog && histLog.head) {
-      s.history = "on";
-      head = histLog.head;
-      for (const p of histLog.uncommitted) suspects.add(p);
-      if (s.historyBase === null) full = true;
-      else if (s.historyBase !== head || histLog.uncommitted.length) {
-        const range = await sb.revisionRange(token, space, s.historyBase);
-        if (range === null) full = true;
-        else for (const p of range) suspects.add(p);
+    try {
+      const histLog = await sb.revisionLog(token, space);
+      if (histLog && histLog.head) {
+        s.history = "on";
+        head = histLog.head;
+        for (const p of histLog.uncommitted) suspects.add(p);
+        if (s.historyBase === null) full = true;
+        else if (s.historyBase !== head || histLog.uncommitted.length) {
+          const range = await sb.revisionRange(token, space, s.historyBase);
+          if (range === null) full = true;
+          else for (const p of range) suspects.add(p);
+        }
+      } else {
+        s.history = "off";
+        s.historyBase = null;
       }
-    } else {
-      s.history = "off";
+    } catch (e) {
+      // The history does not answer (403, 5xx, a timeout): the listing alone, as in a space without
+      // history. With no commit to compare from, the first check that reaches the history again asks for a full scan.
+      log.warn("check.history.failed", { space, error: (e as Error).message });
+      s.history = "unknown";
       s.historyBase = null;
+      suspects.clear();
+      head = null;
+      full = false;
     }
     // A path the history names anew is read now; one it went on naming since a check read it, a few at a time.
     for (const p of [...s.suspects.keys()]) if (!suspects.has(p)) s.suspects.delete(p);
@@ -540,7 +560,7 @@ export class Scanner {
       const changed = new Set<string>();
       for (const f of pages) {
         const rec = s.pages.get(f.name);
-        if (rec && rec.lastModified === f.lastModified && rec.size === f.size && !rec.racy && !due.has(f.name)) continue;
+        if (rec && rec.lastModified === f.lastModified && rec.size === f.size && !rec.racy && !due.has(f.name) && lookupsHold(rec, pass.index)) continue;
         out.read++;
         const cut = cutBefore.has(f.name);
         const r = await this.checkPage(cut ? { ...pass, variables: { ...pass.variables, cutPages: [...cutBefore] } } : pass, f, cut);
@@ -890,4 +910,14 @@ export function renderReport(space: string, s: SpaceState, state: State, config:
 function sameVerdict(s: SpaceState, page: string, record: PageRecord): boolean {
   const key = (x: unknown[]) => JSON.stringify(x);
   return key(s.findings.filter((f) => f.page === page)) === key(record.findings) && key(s.names.filter((n) => n.page === page)) === key(record.names);
+}
+
+/** The key of what the names a page looks up (`PageRecord.lookups`) stand for in a listing. */
+function lookupKey(lookups: readonly string[], index: FileIndex): string {
+  return contentHash(JSON.stringify(lookups.map((p) => index.others(p))));
+}
+
+/** Whether the names the page looks up stand for the files they stood for when it was checked. */
+function lookupsHold(rec: PageRecord, index: FileIndex): boolean {
+  return !rec.lookups || rec.lookupKey === lookupKey(rec.lookups, index);
 }
