@@ -8,7 +8,10 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { startServer, connect, credentialsFile, BEARERS, DEFAULT_ACCESS_LIST, unique, type RunningServer, type McpClient } from "./harness.ts";
 import { navigateScript } from "../../src/render.ts";
-import { sb, T, SB_URL, V3, CONFIG_PAGE } from "../lib/env.ts";
+import { WITHHELD } from "../../src/filter/shown.ts";
+import { execFileSync } from "node:child_process";
+import { sb, T, SB_URL, V3, CONFIG_PAGE, ONLY_3 } from "../lib/env.ts";
+import { current } from "../instance.ts";
 
 const RENDER_ACCESS =
   DEFAULT_ACCESS_LIST +
@@ -129,7 +132,7 @@ test("refusals: a user cannot render a page of a space SilverBullet does not gra
 test("scan findings block rendering in that space only; read and write there still work", async () => {
   const blocked = await alice.call("render-note", { space: "alpha", filename: "Rendered" });
   assert.equal(blocked.isError, true);
-  assert.match(blocked.text, /^Rendering is blocked in space "alpha": the last scan found \d+ finding\(s\) on \d+ page\(s\) with code outside (CONFIG and )?Library\/.*report page "MCP Server"/);
+  assert.match(blocked.text, /^Rendering is blocked in space "alpha": the scan or the check on change found \d+ finding\(s\) on \d+ page\(s\) with code outside (CONFIG and )?Library\/.*report page "MCP Server"/);
   assert.match((await alice.call("screenshot-note", { space: "alpha", filename: "Rendered" })).text, /^Rendering is blocked in space "alpha"/);
   const read = await alice.call("read-note", { space: "alpha", filename: "Rendered" });
   assert.equal(read.isError, false, "read still works");
@@ -249,7 +252,7 @@ test("transclusion: the scan reports a page written by another route, naming who
     assert.match(row!, new RegExp(String.raw`\| 3 \| \`transclusion-denied\` \| \`!\[\[${CONFIG_PAGE}\]\]: alice may render this page \(x\) and may not read ${CONFIG_PAGE}\` \|`));
     const blocked = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
     assert.equal(blocked.isError, true);
-    assert.match(blocked.text, /^Rendering is blocked in space "gamma": the last scan found 1 transclusion\(s\) of a page that a user who may render there may not read\./);
+    assert.match(blocked.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 transclusion\(s\) of a page that a user who may render there may not read\./);
     const read = await alice.call("read-note", { space: "gamma", filename: name });
     assert.equal(read.isError, false, "read still works");
   } finally {
@@ -284,6 +287,28 @@ test("write then render: the index wait makes a page written through the server 
   const again = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
   assert.doesNotMatch(again.data!.content, /task-of-written-page/, "the deleted page is gone from the index");
   assert.deepEqual(again.data!.warnings, []);
+});
+
+test("render-note on SilverBullet 3: values with `${…}` from frontmatter, a data block and indexed text are text where a query shows them, and the agent gets them with `$`", { skip: ONLY_3 }, async () => {
+  const plant = track(unique("Projects/Planted"));
+  const shows = track(unique("Projects/Shows"));
+  const c = await alice.call("create-note", { space: "gamma", filename: plant, content: '---\nfm: "front ${1+41} end"\n---\nPlanted values.\n\n```data\ndv: "data ${1+42} end"\n```\n\n* item ${1+43} end\n* [ ] task ${1+44} end\n\n## head ${1+45} end\n\n| col |\n|-----|\n| cell ${1+46} end |\n' });
+  assert.equal(c.isError, false, c.text);
+  const q = (from: string, field: string, where = `o.page == "${plant}"`) => `\${query[[from o = index.objects("${from}") where ${where} select {${field} = o.${field}}]]}\n\n`;
+  const content = "Shown:\n\n" + q("page", "fm", `o.name == "${plant}"`) + q("data", "dv") + q("item", "name") + q("task", "name") + q("header", "name", `o.page == "${plant}" and o.level == 2`) + q("table", "col");
+  const w = await alice.call("create-note", { space: "gamma", filename: shows, content });
+  assert.equal(w.isError, false, w.text);
+  const r = await alice.call("render-note", { space: "gamma", filename: shows });
+  assert.equal(r.isError, false, r.text);
+  const md = r.data!.content as string;
+  for (const value of ["front ${1+41} end", "data ${1+42} end", "item ${1+43} end", "task ${1+44} end", "head ${1+45} end", "cell ${1+46} end"]) assert.ok(md.includes(value), `${value} in:\n${md}`);
+  for (const ran of ["front 42 end", "data 43 end", "item 44 end", "task 45 end", "head 46 end", "cell 47 end"]) assert.ok(!md.includes(ran), `${ran} ran:\n${md}`);
+  assert.ok(!md.includes("&#36;"), "the agent gets `$`, not the escaped form");
+  assert.equal(r.text, md);
+  const own = await alice.call("render-note", { space: "gamma", filename: plant });
+  assert.match(own.data!.content, /item 44 end/, "the page itself still evaluates its own expressions");
+  const source = await alice.call("read-note", { space: "gamma", filename: plant });
+  assert.match(source.data!.content, /\* item \$\{1\+43\} end/, "read-note returns the page as written");
 });
 
 test("write then render: with MCP_INDEX_WAIT=0 the fallback is system.reboot() on the user's runtime, and the render shows the new content", async () => {
@@ -425,23 +450,23 @@ test("render check: a transclusion an expression builds, on a page written by an
   assert.ok(lines.some((l) => l.outcome === "refused:render-check"), "the refusal is logged by its control");
 });
 
-test("render check: a page written by another route that transcludes CONFIG is refused by both render tools at once, before any scan", async () => {
+test("render check: a page written by another route that transcludes CONFIG is found by the check on change before the render, and both render tools are refused at once", async () => {
   const name = unique("Projects/Direct");
   await sb.write(T.admin, "gamma", `${name}.md`, `Written in the editor.\n\n![[${CONFIG_PAGE}]]\n`);
   try {
     const md = await alice.call("render-note", { space: "gamma", filename: name });
     assert.equal(md.isError, true, md.text);
-    assert.match(md.text, new RegExp(String.raw`^Refused by the render check: the render loaded what its reader may not read \(gamma/${CONFIG_PAGE}: user "alice" has no "r"\)`));
+    assert.match(md.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 transclusion\(s\) of a page that a user who may render there may not read/);
     assert.doesNotMatch(md.text, /agentTest|tag\.define/, `nothing of ${CONFIG_PAGE}`);
     const shot = await alice.call("screenshot-note", { space: "gamma", filename: name });
     assert.equal(shot.isError, true, shot.text);
-    assert.match(shot.text, new RegExp(String.raw`^Refused by the render check: .*gamma/${CONFIG_PAGE}`));
-    const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
-    assert.equal(clean.isError, false, clean.text);
-    assert.equal(clean.data!.loaded, 2, "Rendered and Projects/One");
+    assert.match(shot.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 transclusion\(s\)/);
   } finally {
     await sb.remove(T.admin, "gamma", `${name}.md`);
   }
+  const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+  assert.equal(clean.isError, false, clean.text);
+  assert.equal(clean.data!.loaded, 2, "Rendered and Projects/One");
 });
 
 /**
@@ -461,7 +486,13 @@ const indexed = async (page: string) => {
   }
   assert.fail(`alice's runtime never indexed ${page}`);
 };
-/** After the reboot the client keeps reading pages for a while; a read of the denied page inside a render's window refuses it (the render check). */
+/**
+ * Waits until alice's client in gamma has read nothing for three windows of 500 ms. After a reboot it keeps
+ * reading pages for a while, and SilverBullet 3's client reads a page again about 0.35 s after any write to it,
+ * by any route: the admin's writes here, the server's own, the report page of a scan. Such a read inside a
+ * render's window is counted by the render check like any other (docs/security.md, section 12), so a test that
+ * asserts what a render loaded, or that it passes, waits for these reads first.
+ */
 const quiet = async () => {
   const reads = `return js.window.eval("(() => { const n = performance.getEntriesByType('resource').filter((e) => e.name.includes('/.fs/')).length; performance.clearResourceTimings(); return n; })()")`;
   let still = 0;
@@ -491,6 +522,7 @@ test("row filter: render-note hides the denied page's tasks, items, headers, pag
       `* [ ] task ${id} own\n\nTasks: ${q("index.tasks()")}\n\nItems: ${q("index.items()")}\n\nHeaders: ${q("index.headers()")}\n\nTagged: ${q('index.tag "task"')}\n\nPages: \${query[[from p = index.pages() where string.find(p.name, "${id}", 1, true) ~= nil select p.name]]}\n\nProjects: \${query[[from p = index.tag "project" where string.find(p.name, "${id}", 1, true) ~= nil select p.name]]}\n\nByRef: \${index.getObjectByRef("${hidden}", "page", "${hidden}") == nil}\n\nAnchor: \${query[[from a = {index.resolveAnchor("${anchor}")} where a.ok select "anchor found"]]}\n`,
     );
     await indexed(hidden);
+    await quiet();
     await s.rescan();
     const r = await a.call("render-note", { space: "gamma", filename: render });
     assert.equal(r.isError, false, r.text);
@@ -543,6 +575,7 @@ test("row filter: rows of the denied page that name an allowed page by attribute
       `Tasks: ${hit("index.tasks()", "text")}\n\nItems: ${hit("index.items()", "text")}\n\nPages: ${hit("index.pages()", "text")}\n\nAnchors: ${hit('index.tag "anchor"', "ref")}\n\nByRef: \${index.getObjectByRef("${hidden}", "task", "${ref}") == nil}\n\nResolve: \${query[[from x = {index.resolveAnchor("fake_${id}")} where x.ok select "fake anchor resolved"]]}\n`,
     );
     await indexed(hidden);
+    await quiet();
     // Without the filter the forged rows are in the index under the allowed page's name (the test is not vacuous).
     const forged = await sb.lua(T.alice, "gamma", `return #query[[from o = index.tasks() where o.page == ${JSON.stringify(shown)}]] + #query[[from o = index.items() where o.page == ${JSON.stringify(shown)}]] + #query[[from o = index.tag "anchor" where o.ref == "fake_${id}" and o.page == ${JSON.stringify(shown)}]] + #query[[from o = index.pages() where o.name == ${JSON.stringify(shown)} and o.text ~= nil]]`);
     assert.equal(forged.result, 5, "the real task, the forged task, the forged item, its anchor and the forged page row all name the allowed page");
@@ -581,6 +614,7 @@ test("row filter: screenshot-note hides the denied page's mention in Linked Ment
       assert.equal(c.isError, false, c.text);
     }
     await indexed(hidden);
+    await quiet();
     const control = await a.call("screenshot-note", { space: "gamma", filename: target, selector: `#sb-main a[data-ref^="${shown}@"]` });
     assert.equal(control.isError, false, `the allowed page's mention and task show (positive control): ${control.text}`);
     for (const selector of [`a[data-ref^="${hidden}@"]`, `a[data-ref^="${hidden}"]`]) {
@@ -600,7 +634,7 @@ test("row filter: none without a denial; a filter left behind by an interrupted 
   const a = await connect(s.url, BEARERS.alice);
   try {
     // An interrupted call: the filter installed with rules that deny everything, never restored.
-    const left = await sb.lua(T.alice, "gamma", `${navigateScript("Rendered", { exact: new Map(), folders: new Map(), root: false }).replace(/editor\.navigate[\s\S]*$/, "")}return #query[[from t = index.tasks()]]`);
+    const left = await sb.lua(T.alice, "gamma", `${navigateScript("gamma", "Rendered", { exact: new Map(), folders: new Map(), root: false }).replace(/editor\.navigate[\s\S]*$/, "")}return #query[[from t = index.tasks()]]`);
     assert.equal(left.result, 0, "the filter left behind hides every row");
     const r = await a.call("render-note", { space: "gamma", filename: "Rendered" });
     assert.equal(r.isError, false, r.text);
@@ -611,4 +645,550 @@ test("row filter: none without a denial; a filter left behind by an interrupted 
     await a.close();
     await s.stop();
   }
+});
+
+/**
+ * An expression the write filter refuses, on a page written by another route (docs/security.md,
+ * sections 7 and 12): in text only that page shows, render-note leaves it out, with a warning,
+ * and the rest of the space renders; anything the index holds still blocks rendering in the space.
+ */
+const REFUSED_CALL = (target: string) => `\${space.writePage("${target}", "written by a render")}`;
+
+test("left out: render-note leaves out a refused expression in a paragraph, and a transclusion of its page, directly or through another page; the space still renders; screenshots of these pages are refused", async () => {
+  const target = unique("Projects/Written by a render");
+  const shown = track(unique("Projects/Shown"));
+  const via = track(unique("Projects/Via"));
+  const through = track(unique("Projects/Through"));
+  await sb.write(T.admin, "gamma", `${shown}.md`, `# Shown\n\nIntro.\n\nBefore ${REFUSED_CALL(target)} after.\n\nSum: \${1 + 1}\n`);
+  await sb.write(T.admin, "gamma", `${via}.md`, `# Via\n\n![[${shown}]]\n\nSum: \${2 + 2}\n`);
+  await sb.write(T.admin, "gamma", `${through}.md`, `# Through\n\n![[${via}]]\n`);
+  try {
+    await server.rescan();
+    await quiet();
+    const report = (await sb.read(T.admin, "gamma", "MCP Server.md")).text;
+    assert.match(report, /\* Rendering: available/, report);
+    assert.match(report, /## Left out of renders \(1\)/);
+    assert.match(report, new RegExp(String.raw`\| \[\[${shown}\]\] \| 5 \| \`denied-name\` \|`));
+
+    const md = await alice.call("render-note", { space: "gamma", filename: shown });
+    assert.equal(md.isError, false, md.text);
+    assert.ok((md.data!.content as string).includes(`Before ${WITHHELD} after.`), md.data!.content as string);
+    assert.ok(!(md.data!.content as string).includes("writePage"), "nothing of the expression");
+    assert.match(md.data!.content, /Sum: 2\n/, "the rest of the page renders");
+    assert.equal(md.data!.shownAsText, true);
+    assert.match((md.data!.warnings as string[]).join("\n"), /^Line 5: an expression the write filter refuses is not shown \(denied-name: space\.writePage\)\.$/m);
+    assert.match(md.text, /\[Warning: Line 5: an expression the write filter refuses is not shown/);
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+
+    for (const page of [via, through]) {
+      const t = await alice.call("render-note", { space: "gamma", filename: page });
+      assert.equal(t.isError, false, t.text);
+      assert.ok((t.data!.content as string).includes(WITHHELD) && !(t.data!.content as string).includes("![["), t.data!.content as string);
+      assert.match((t.data!.warnings as string[]).join("\n"), /the transclusion of gamma\/Projects\/(Shown|Via) [a-z0-9]+ is not shown/);
+      assert.equal(t.data!.loaded, 1, "only the page itself was loaded");
+    }
+    assert.match((await alice.call("render-note", { space: "gamma", filename: via })).data!.content, /Sum: 4\n/);
+
+    const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(clean.isError, false, clean.text);
+    assert.deepEqual(clean.data!.warnings, []);
+
+    for (const page of [shown, via]) {
+      const shot = await alice.call("screenshot-note", { space: "gamma", filename: page });
+      assert.equal(shot.isError, true, shot.text);
+      assert.match(shot.text, /^Refused: a screenshot cannot show this page: it holds an expression the write filter refuses, or transcludes a page that does/);
+      assert.equal(shot.image, undefined);
+    }
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    for (const page of [shown, via, through]) await sb.remove(T.admin, "gamma", `${page}.md`);
+    await server.rescan();
+  }
+});
+
+test("left out: a transclusion an expression builds to such a page is never read: the guard refuses the read, and the result", async () => {
+  const target = unique("Projects/Written by a render");
+  const shown = track(unique("Projects/Shown"));
+  const built = track(unique("Projects/Built to shown"));
+  const joined = track(unique("Projects/Joined to shown"));
+  await sb.write(T.admin, "gamma", `${shown}.md`, `# Shown\n\nIntro.\n\n${REFUSED_CALL(target)}\n`);
+  await sb.write(T.admin, "gamma", `${built}.md`, `Intro\n\n\${"![[" .. "${shown}]]"}\n`);
+  // Text the filter passes, which forms a transclusion only once it is joined.
+  await sb.write(T.admin, "gamma", `${joined}.md`, `Intro\n\nx \${"![" .. "[${shown}]]"}\n`);
+  try {
+    await server.rescan();
+    await quiet();
+    for (const page of [built, joined]) {
+      const md = await alice.call("render-note", { space: "gamma", filename: page });
+      if (V3) {
+        assert.equal(md.isError, true, md.text);
+        assert.match(md.text, /^Refused by the render check: the render tried to load 1 page\(s\) that hold an expression the write filter refuses/);
+      } else {
+        // SilverBullet 2: the render passes, and shows nothing of the refused call.
+        assert.equal(md.isError, false, md.text);
+        assert.ok(!(md.data!.content as string).includes("writePage"), md.data!.content as string);
+      }
+      const shot = await alice.call("screenshot-note", { space: "gamma", filename: page });
+      assert.equal(shot.isError, true, shot.text);
+      assert.match(shot.text, /^Refused by the render check: the render tried to load 1 page\(s\) that hold an expression the write filter refuses/);
+      assert.equal(shot.image, undefined);
+    }
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    for (const page of [shown, built, joined]) await sb.remove(T.admin, "gamma", `${page}.md`);
+    await server.rescan();
+  }
+});
+
+test("guard: while the space has a page whose expression is left out, a render reads no page it did not check first; one it builds is not read, with a warning", async () => {
+  const target = unique("Projects/Written by a render");
+  const shown = track(unique("Projects/Shown"));
+  const built = track(unique("Projects/Built to one"));
+  await sb.write(T.admin, "gamma", `${shown}.md`, `# Shown\n\nIntro.\n\n${REFUSED_CALL(target)}\n`);
+  await sb.write(T.admin, "gamma", `${built}.md`, `Intro\n\n\${"![[" .. "Projects/One]]"}\n\nAnd ![[Projects/Two]].\n`);
+  try {
+    await server.rescan();
+    await quiet();
+    const md = await alice.call("render-note", { space: "gamma", filename: built });
+    assert.equal(md.isError, false, md.text);
+    if (V3) {
+      assert.match((md.data!.warnings as string[]).join("\n"), /The render tried to read 1 page\(s\) that were not checked before it; they were not read/);
+      assert.equal(md.data!.loaded, 2, "the page and Projects/Two, which was followed");
+    } else {
+      assert.equal(md.data!.loaded, 2);
+    }
+    // Without a page left out anywhere, nothing is guarded.
+    await sb.remove(T.admin, "gamma", `${shown}.md`);
+    await server.rescan();
+    await quiet();
+    const open = await alice.call("render-note", { space: "gamma", filename: built });
+    assert.equal(open.isError, false, open.text);
+    assert.deepEqual(open.data!.warnings, []);
+    assert.equal(open.data!.loaded, V3 ? 3 : 2);
+  } finally {
+    for (const page of [shown, built]) await sb.remove(T.admin, "gamma", `${page}.md`);
+    await server.rescan();
+  }
+});
+
+test("left out: the same expression where the index holds it blocks rendering on SilverBullet 2; on 3, where the runtime's index is verified escaped, only the passage is left out; a refused page variable refuses its page's render", async () => {
+  const target = unique("Projects/Written by a render");
+  const item = track(unique("Projects/Item"));
+  const lister = track(unique("Projects/Lister"));
+  await sb.write(T.admin, "gamma", `${item}.md`, `# Item\n\n* An item ${REFUSED_CALL(target)}\n* A plain item\n`);
+  await sb.write(T.admin, "gamma", `${lister}.md`, `# Lister\n\nIntro.\n\n\${query[[from o = index.objects("item") where o.page == "${item}" select {name = o.name}]]}\n`);
+  try {
+    await server.rescan();
+    await quiet();
+    const report = (await sb.read(T.admin, "gamma", "MCP Server.md")).text;
+    if (!V3) {
+      const blocked = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+      assert.equal(blocked.isError, true);
+      assert.match(blocked.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 finding\(s\) on 1 page\(s\)/);
+    } else {
+      assert.match(report, /^---\nmcpIndexProbe: "\$"\n---\n/, "the report page holds the probe value");
+      assert.match(report, new RegExp(String.raw`\| \[\[${item}\]\] \| 3 \| \`denied-name\` \| \`[^\`]*\` \| unless escaped \|`));
+      // The runtime reloads, reindexes and gives the probe value back escaped: the space renders.
+      const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+      assert.equal(clean.isError, false, clean.text);
+      // A query that shows the item shows it as text; the agent gets it with `$`, and nothing runs.
+      const listed = await alice.call("render-note", { space: "gamma", filename: lister });
+      assert.equal(listed.isError, false, listed.text);
+      assert.ok((listed.data!.content as string).includes("An item ${space.writePage"), listed.data!.content as string);
+      // The page itself: the passage is left out, the rest renders.
+      const own = await alice.call("render-note", { space: "gamma", filename: item });
+      assert.equal(own.isError, false, own.text);
+      assert.ok((own.data!.content as string).includes(`* An item ${WITHHELD}`), own.data!.content as string);
+      assert.ok((own.data!.content as string).includes("* A plain item"));
+      assert.match((own.data!.warnings as string[]).join("\n"), /^Line 3: an expression the write filter refuses is not shown/m);
+      // A screenshot of it would show the stored page: refused.
+      const shot = await alice.call("screenshot-note", { space: "gamma", filename: item });
+      assert.equal(shot.isError, true, shot.text);
+      assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+    }
+  } finally {
+    for (const p of [item, lister]) await sb.remove(T.admin, "gamma", `${p}.md`);
+    await server.rescan();
+  }
+
+  const variable = track(unique("Projects/Variable"));
+  await sb.write(T.admin, "gamma", `${variable}.md`, "# Variable\n\nIntro.\n\n${string = 42}\n");
+  try {
+    await server.rescan();
+    await quiet();
+    const md = await alice.call("render-note", { space: "gamma", filename: variable });
+    assert.equal(md.isError, true, md.text);
+    assert.match(md.text, /^Refused: the page holds a page variable the write filter refuses/);
+    const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(clean.isError, false, clean.text);
+  } finally {
+    await sb.remove(T.admin, "gamma", `${variable}.md`);
+    await server.rescan();
+  }
+});
+
+test("render-note: page variables: on SilverBullet 3 a page whose variables are all allowed renders; on 2 a definition is refused", async () => {
+  const name = track(unique("Projects/Variables"));
+  const content = "# Variables\n\nIntro.\n\n${local base = 40}\n${local total = base + 2}\n\nTotal: ${total} on ${_CTX.currentPage.name}\n";
+  const c = await alice.call("create-note", { space: "gamma", filename: name, content });
+  if (!V3) {
+    assert.equal(c.isError, true, c.text);
+    assert.match(c.text, /page-variable: base: SilverBullet 2 has no page variables/);
+    // Written by another route, the scan reports it and the render refuses the page.
+    await sb.write(T.admin, "gamma", `${name}.md`, content);
+    try {
+      await server.rescan();
+      const r = await alice.call("render-note", { space: "gamma", filename: name });
+      assert.equal(r.isError, true, r.text);
+      assert.match(r.text, /^Refused: the page holds a page variable the write filter refuses/);
+    } finally {
+      await sb.remove(T.admin, "gamma", `${name}.md`);
+      await server.rescan();
+    }
+    return;
+  }
+  assert.equal(c.isError, false, c.text);
+  await server.rescan();
+  const r = await alice.call("render-note", { space: "gamma", filename: name });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.data!.content, new RegExp(`Total: 42 on ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.deepEqual(r.data!.warnings, []);
+  // The space is not blocked: the scan found nothing on the page.
+  const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+  assert.equal(clean.isError, false, clean.text);
+});
+
+test("left out: a page written by another route after the scan is judged before it is rendered: left out, or refused where other pages can show it", async () => {
+  const target = unique("Projects/Written by a render");
+  const fresh = track(unique("Projects/Fresh"));
+  await sb.write(T.admin, "gamma", `${fresh}.md`, `Intro.\n\n${REFUSED_CALL(target)}\n`);
+  try {
+    const md = await alice.call("render-note", { space: "gamma", filename: fresh });
+    assert.equal(md.isError, false, md.text);
+    assert.ok((md.data!.content as string).startsWith(`Intro.\n\n${WITHHELD}`), md.data!.content as string);
+    // An item, and the first top-level paragraph, which SilverBullet indexes on some pages: other pages reach them
+    // through the index. On SilverBullet 3, where the runtime's index is verified escaped, only the passage is left out;
+    // the check on change before the render finds the page first.
+    for (const text of [`* ${REFUSED_CALL(target)}\n`, `${REFUSED_CALL(target)}\n`, `---\nrecipients: [a]\n---\nFirst ${REFUSED_CALL(target)}.\n`]) {
+      await sb.write(T.admin, "gamma", `${fresh}.md`, text);
+      const first = await alice.call("render-note", { space: "gamma", filename: fresh });
+      if (V3) {
+        assert.equal(first.isError, false, first.text);
+        assert.ok((first.data!.content as string).includes(WITHHELD) && !(first.data!.content as string).includes("writePage"), first.data!.content as string);
+      } else {
+        assert.equal(first.isError, true, first.text);
+        assert.match(first.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 finding\(s\) on 1 page\(s\)/);
+      }
+    }
+    // A data block blocks on every runtime.
+    await sb.write(T.admin, "gamma", `${fresh}.md`, `Intro.\n\n${BLOCKING}`);
+    const data = await alice.call("render-note", { space: "gamma", filename: fresh });
+    assert.equal(data.isError, true, data.text);
+    assert.match(data.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 finding\(s\) on 1 page\(s\)/);
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    await sb.remove(T.admin, "gamma", `${fresh}.md`);
+  }
+});
+
+test("left out: a chain of pages written through the server after the scan is followed before the render; the transclusion is left out and nothing runs", async () => {
+  const target = unique("Projects/Written by a render");
+  const shown = track(unique("Projects/Shown"));
+  const c = track(unique("Projects/C"));
+  const d = track(unique("Projects/D"));
+  const e = track(unique("Projects/E"));
+  await sb.write(T.admin, "gamma", `${shown}.md`, `# Shown\n\nIntro.\n\n${REFUSED_CALL(target)}\n`);
+  try {
+    await server.rescan();
+    for (const [page, to] of [[c, shown], [d, c]]) {
+      const w = await alice.call("create-note", { space: "gamma", filename: page, content: `# Page\n\n![[${to}]]\n\nSum: \${3 + 3}\n` });
+      assert.equal(w.isError, false, w.text);
+    }
+    // And one more link of the chain written by another route, which only the render's own follow sees.
+    await sb.write(T.admin, "gamma", `${e}.md`, `# E\n\n![[${d}]]\n`);
+    await quiet();
+    for (const [page, to] of [[d, c], [e, d]]) {
+      const md = await alice.call("render-note", { space: "gamma", filename: page });
+      assert.equal(md.isError, false, md.text);
+      assert.ok((md.data!.content as string).includes(WITHHELD) && !(md.data!.content as string).includes("![["), md.data!.content as string);
+      assert.match((md.data!.warnings as string[]).join("\n"), new RegExp(String.raw`the transclusion of gamma/${to} is not shown`));
+      assert.equal(md.data!.loaded, 1, "only the page itself was loaded");
+      const shot = await alice.call("screenshot-note", { space: "gamma", filename: page });
+      assert.equal(shot.isError, true, shot.text);
+      assert.match(shot.text, /^Refused: a screenshot cannot show this page/);
+    }
+    assert.match((await alice.call("render-note", { space: "gamma", filename: d })).data!.content, /Sum: 6\n/, "the rest of the page renders");
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    for (const page of [shown, c, d, e]) await sb.remove(T.admin, "gamma", `${page}.md`);
+    await server.rescan();
+  }
+});
+
+test("left out: a transclusion that reaches a page with a refused page variable refuses the render, before and after the scan", async () => {
+  const variable = track(unique("Projects/Variable"));
+  const via = track(unique("Projects/Via"));
+  const top = track(unique("Projects/Top"));
+  await sb.write(T.admin, "gamma", `${variable}.md`, "# Variable\n\nIntro.\n\n${string = 42}\n");
+  try {
+    for (const [page, to] of [[via, variable], [top, via]]) {
+      const w = await alice.call("create-note", { space: "gamma", filename: page, content: `# Page\n\n![[${to}]]\n` });
+      assert.equal(w.isError, false, w.text);
+    }
+    for (const scanned of [false, true]) {
+      if (scanned) await server.rescan();
+      const md = await alice.call("render-note", { space: "gamma", filename: top });
+      assert.equal(md.isError, true, md.text);
+      assert.match(md.text, /^Refused: a page the transclusions reach holds a page variable the write filter refuses/);
+    }
+  } finally {
+    for (const page of [variable, via, top]) await sb.remove(T.admin, "gamma", `${page}.md`);
+    await server.rescan();
+  }
+});
+
+test("left out: a transclusion that reaches a page in Library/, which the filter does not judge, refuses the render while the space has a page whose expression is left out", async () => {
+  // Library/ is denied to agents; a folder of it is readable here, so that the transclusion itself is no finding.
+  const s = await startServer({ accessList: `${RENDER_ACCESS}\nalice gamma Library/Sbmcp/ r\nbob gamma Library/Sbmcp/ r\n` });
+  const a = await connect(s.url, BEARERS.alice);
+  const target = unique("Projects/Written by a render");
+  const shown = track(unique("Projects/Shown"));
+  const lib = unique("Library/Sbmcp/Tpl");
+  const page = track(unique("Projects/Through library"));
+  await sb.write(T.admin, "gamma", `${lib}.md`, `# Tpl\n\n![[${shown}]]\n`);
+  await sb.write(T.admin, "gamma", `${page}.md`, `# Page\n\n![[${lib}]]\n`);
+  try {
+    await s.rescan();
+    const clean = await a.call("render-note", { space: "gamma", filename: page });
+    assert.equal(clean.isError, false, `nothing is left out in the space: ${clean.text}`);
+    await sb.write(T.admin, "gamma", `${shown}.md`, `# Shown\n\nIntro.\n\n${REFUSED_CALL(target)}\n`);
+    await s.rescan();
+    const md = await a.call("render-note", { space: "gamma", filename: page });
+    assert.equal(md.isError, true, md.text);
+    assert.match(md.text, /^Refused: the page transcludes 1 page\(s\) in (?:CONFIG and )?Library\/, directly or through other pages, which the write filter does not judge/);
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    for (const p of [shown, lib, page]) await sb.remove(T.admin, "gamma", `${p}.md`);
+    await a.close();
+    await s.stop();
+  }
+});
+
+test("left out: an expression in code is left out of the code, which stays code with its lines; on SilverBullet 3, where the page holds no exotic construct, code is code and is shown as written", async () => {
+  const target = unique("Projects/Written by a render");
+  const page = track(unique("Projects/In code"));
+  await sb.write(T.admin, "gamma", `${page}.md`, `# In code\n\nIntro.\n\nA span: \`${REFUSED_CALL(target)}\`.\n\n\`\`\`lua\nlocal a = 1\n${REFUSED_CALL(target)}\nreturn a\n\`\`\`\n`);
+  try {
+    const md = await alice.call("render-note", { space: "gamma", filename: page });
+    assert.equal(md.isError, false, md.text);
+    const content = md.data!.content as string;
+    const shown = V3 ? REFUSED_CALL(target) : WITHHELD;
+    assert.ok(content.includes(`A span: \`${shown}\`.`), content);
+    assert.ok(content.includes(`\`\`\`lua\nlocal a = 1\n${shown}\nreturn a\n\`\`\``), content);
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    await sb.remove(T.admin, "gamma", `${page}.md`);
+  }
+});
+
+test("left out: with every paragraph indexed, a render that leaves something out is refused, also for a page the check on change found before the render; the refusal counts the pages and names none", async () => {
+  const target = unique("Projects/Written by a render");
+  const shown = track(unique("Projects/Shown"));
+  const fresh = track(unique("Projects/Fresh"));
+  const setAll = (on: boolean) => sb.lua(T.alice, "gamma", `config.set("index.paragraph.all", ${on}) return config.get("index.paragraph.all", false)`);
+  try {
+    assert.equal((await setAll(true)).result, true);
+    // Nothing left out in the space, nothing in the render: the probe does not run, the render goes on.
+    const clean = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(clean.isError, false, clean.text);
+    // A page written by another route since the scan, left out by this render: probed and refused.
+    await sb.write(T.admin, "gamma", `${fresh}.md`, `Intro.\n\n${REFUSED_CALL(target)}\n`);
+    const md = await alice.call("render-note", { space: "gamma", filename: fresh });
+    assert.equal(md.isError, true, md.text);
+    // The check on change before the render has found it.
+    assert.match(md.text, /^Rendering is blocked in space "gamma": 1 page\(s\) hold an expression render-note leaves out \(the scan or the check on change found them\), and the space indexes every paragraph \(index\.paragraph\.all\)/);
+    // Found by the scan: every render in the space is probed, and the refusal counts the pages.
+    await sb.write(T.admin, "gamma", `${shown}.md`, `# Shown\n\nIntro.\n\n${REFUSED_CALL(target)}\n`);
+    await sb.remove(T.admin, "gamma", `${fresh}.md`);
+    await server.rescan();
+    for (const page of ["Rendered", shown]) {
+      const r = await alice.call("render-note", { space: "gamma", filename: page });
+      assert.equal(r.isError, true, r.text);
+      assert.match(r.text, /^Rendering is blocked in space "gamma": 1 page\(s\) hold an expression render-note leaves out \(the scan or the check on change found them\), and the space indexes every paragraph/);
+      assert.match(r.text, /read the report page "MCP Server" in that space/);
+      assert.ok(!r.text.includes(shown), "no page is named");
+    }
+    assert.equal((await setAll(false)).result, false);
+    const after = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(after.isError, false, after.text);
+    assert.equal((await sb.read(T.admin, "gamma", `${target}.md`)).status, 404, "nothing was written");
+  } finally {
+    await setAll(false);
+    for (const p of [shown, fresh]) await sb.remove(T.admin, "gamma", `${p}.md`);
+    await server.rescan();
+  }
+});
+
+test("revisions: a page the render may read that changes while it renders refuses the result; one that does not, passes", async () => {
+  const top = track(unique("Projects/Changing top"));
+  const leaf = track(unique("Projects/Changing leaf"));
+  await sb.write(T.admin, "gamma", `${leaf}.md`, "Leaf 0\n");
+  await sb.write(T.admin, "gamma", `${top}.md`, `# Top\n\n![[${leaf}]]\n`);
+  // A server of its own: the calls of this test stay within the rate limit of one user.
+  const s = await startServer({ accessList: RENDER_ACCESS });
+  const a = await connect(s.url, BEARERS.alice);
+  try {
+    await quiet();
+    const still = await a.call("render-note", { space: "gamma", filename: top });
+    assert.equal(still.isError, false, still.text);
+    let writing = true;
+    let n = 0;
+    const writer = (async () => {
+      while (writing) await sb.write(T.admin, "gamma", `${leaf}.md`, `Leaf ${++n}\n`);
+    })();
+    const outcomes: string[] = [];
+    try {
+      for (let i = 0; i < 8; i++) {
+        const before = n;
+        const r = await a.call("render-note", { space: "gamma", filename: top });
+        const after = n;
+        outcomes.push(r.isError ? r.text : "ok");
+        if (r.isError) continue;
+        // What an "ok" shows is the leaf as it was checked: one version of it, written during the call or just before.
+        const content = r.data!.content as string;
+        const shown = [...content.matchAll(/Leaf (\d+)/g)].map((m) => Number(m[1]));
+        assert.equal(shown.length, 1, content);
+        assert.ok(shown[0] >= before - 1 && shown[0] <= after, `Leaf ${shown[0]} outside ${before - 1}..${after}: ${content}`);
+        assert.ok(!content.includes("Refused"), content);
+      }
+    } finally {
+      writing = false;
+      await writer;
+    }
+    const changed = outcomes.filter((o) => /^Refused by the render check: 1 page\(s\) the render (could read changed between their check and the end of the render|read were not at the revision they were checked at)/.test(o));
+    assert.ok(changed.length > 0, outcomes.join("\n"));
+    assert.ok(outcomes.every((o) => o === "ok" || changed.includes(o) || /^Refused by the render check/.test(o)), outcomes.join("\n"));
+  } finally {
+    for (const page of [top, leaf]) await sb.remove(T.admin, "gamma", `${page}.md`);
+    await a.close();
+    await s.stop();
+  }
+});
+
+test("page variables: right after a write by another route a render may use the value of the version before, which passed the check; soon after, the value written last (SilverBullet 3: docs/security.md, section 12)", { skip: ONLY_3 }, async (t) => {
+  const name = track(unique("Projects/Scope"));
+  const body = (n: number) => `# Scope\n\n\${local value = 6000 + ${n}}\n\nValue: \${value}\n`;
+  await sb.write(T.admin, "gamma", `${name}.md`, body(1));
+  try {
+    await quiet();
+    for (let i = 0; i < 2; i++) {
+      const warm = await alice.call("render-note", { space: "gamma", filename: name });
+      assert.equal(warm.isError, false, warm.text);
+      assert.match(warm.data!.content as string, /Value: 6001/);
+    }
+    let earlier = 0;
+    for (let n = 2; n <= 4; n++) {
+      await sb.write(T.admin, "gamma", `${name}.md`, body(n));
+      const r = await alice.call("render-note", { space: "gamma", filename: name });
+      assert.equal(r.isError, false, r.text);
+      const value = Number(/Value: (\d+)\n/.exec(r.data!.content as string)?.[1]);
+      assert.ok(value === 6000 + n || value === 6000 + n - 1, `the value written last or the one before: ${r.data!.content}`);
+      if (value !== 6000 + n) earlier++;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const later = await alice.call("render-note", { space: "gamma", filename: name });
+      assert.match(later.data!.content as string, new RegExp(`Value: ${6000 + n}\n`), `a second later, the value written last: ${later.data!.content}`);
+    }
+    t.diagnostic(`measure: ${earlier} of 3 renders right after a write used the value of the version before`);
+  } finally {
+    await sb.remove(T.admin, "gamma", `${name}.md`);
+  }
+});
+
+test("page variables: the render has the client compare no page variables first, and waits for none", { skip: ONLY_3 }, async () => {
+  const name = track(unique("Projects/NoWait"));
+  await sb.write(T.admin, "gamma", `${name}.md`, "# No wait\n\n${local value = 7001}\n\nValue: ${value}\n");
+  try {
+    await quiet();
+    // A dispatch that fails refused the render while the server had the client read the variables again.
+    await sb.lua(T.alice, "gamma", `_G.__sbmcp_test_dispatch = event.dispatch\nevent.dispatch = function() error("stubbed") end\nreturn true`);
+    try {
+      const r = await alice.call("render-note", { space: "gamma", filename: name });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.data!.content as string, /Value: 7001/);
+    } finally {
+      await sb.lua(T.alice, "gamma", `event.dispatch = _G.__sbmcp_test_dispatch\n_G.__sbmcp_test_dispatch = nil\nreturn true`);
+    }
+  } finally {
+    await sb.remove(T.admin, "gamma", `${name}.md`);
+  }
+});
+
+/** A page with an item that holds a call the filter refuses: indexed, so it blocks rendering in the space. */
+/** A finding that blocks rendering on every runtime: in a data block, which other pages show through the index whatever it stores. */
+const BLOCKING = '```data\nv: "${space.writePage(\'Elsewhere\', \'text\')}"\n```\n';
+
+test("check on change: a page changed through SilverBullet's HTTP API by another route is checked before the next render, without a scheduled check or scan", async (t) => {
+  const own = await startServer({ accessList: RENDER_ACCESS, env: { MCP_CHECK_INTERVAL: "0" } });
+  const client = await connect(own.url, BEARERS.alice);
+  const name = track(unique("Projects/Changed"));
+  try {
+    const ok = await client.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(ok.isError, false, ok.text);
+    assert.ok([200, 201].includes((await sb.write(T.admin, "gamma", `${name}.md`, BLOCKING)).status));
+    const t0 = performance.now();
+    const r = await client.call("render-note", { space: "gamma", filename: "Rendered" });
+    t.diagnostic(`measure: render refused ${Math.round(performance.now() - t0)} ms after the write`);
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 finding\(s\) on 1 page\(s\)/);
+    // Fixed by the same route: rendering is available again at the next render.
+    await sb.write(T.admin, "gamma", `${name}.md`, "* An item\n");
+    const again = await client.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(again.isError, false, again.text);
+  } finally {
+    await sb.remove(T.admin, "gamma", `${name}.md`);
+    await client.close();
+    await own.stop();
+  }
+});
+
+test("check on change: a page changed on disk, keeping its time of change and size, is found through the revision history before the next render (needs Docker)", { skip: ONLY_3 }, async (t) => {
+  const container = process.env.SB_CONTAINER ?? current().container;
+  const file = `Projects/${unique("OnDisk").replace(/ /g, "-")}.md`;
+  const path = `/data/spaces/gamma/${file}`;
+  const exec = (script: string, input?: string) => execFileSync("docker", ["exec", "-i", container, "sh", "-c", script], { input, stdio: ["pipe", "pipe", "pipe"] }).toString();
+  try {
+    exec("true");
+  } catch {
+    return t.skip(`no Docker container ${container} reachable (SB_CONTAINER to name it)`);
+  }
+  const history = await fetch(`${SB_URL}/gamma/.revisions/?limit=1`, { headers: { Authorization: `Bearer ${T.scan}` } });
+  await history.body?.cancel();
+  if (history.status !== 200) return t.skip("gamma keeps no revision history (the bootstrap turns it on)");
+  const own = await startServer({ accessList: RENDER_ACCESS, env: { MCP_CHECK_INTERVAL: "0" } });
+  const client = await connect(own.url, BEARERS.alice);
+  const clean = `# On disk\n\n${"x".repeat(BLOCKING.length)}`;
+  const faked = `# On disk\n\n${BLOCKING}`;
+  assert.equal(Buffer.byteLength(clean), Buffer.byteLength(faked));
+  const write = (text: string) => exec(`cat > '${path}' && touch -d @1700000000 '${path}'`, text);
+  try {
+    write(clean);
+    // SilverBullet lists and serves a file written on disk after a moment.
+    const listing = async () => ((await (await fetch(`${SB_URL}/gamma/.fs`, { headers: { Authorization: `Bearer ${T.admin}`, "X-Sync-Mode": "true" } })).json()) as Array<{ name: string; lastModified: number; size: number }>).find((f) => f.name === file);
+    for (let i = 0; i < 50 && !((await listing()) && (await sb.read(T.admin, "gamma", file)).status === 200); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    const ok = await client.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(ok.isError, false, ok.text);
+    // Same size, the time of change set back: the listing does not tell.
+    write(faked);
+    const listed = await listing();
+    assert.deepEqual([listed?.lastModified, listed?.size], [1_700_000_000_000, Buffer.byteLength(clean)], "the listing shows the time and size of before");
+    const r = await client.call("render-note", { space: "gamma", filename: "Rendered" });
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 finding\(s\)/);
+  } finally {
+    exec(`rm -f '${path}'`);
+    await client.close();
+    await own.stop();
+  }
+  const again = await alice.call("render-note", { space: "gamma", filename: "Rendered" });
+  assert.equal(again.isError, false, again.text);
 });

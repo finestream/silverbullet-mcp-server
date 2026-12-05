@@ -1,6 +1,6 @@
 // The SilverBullet HTTP API as the server uses it: the file API of one space
-// (`/<space>/.fs`), the space configuration (`/<space>/.config`) and the
-// Runtime API (`/<space>/.runtime/*`, docs/architecture.md section 5), every
+// (`/<space>/.fs`), the space configuration (`/<space>/.config`), the space's
+// revision history (`/<space>/.revisions/`, read only) and the Runtime API (`/<space>/.runtime/*`, docs/architecture.md section 5), every
 // call with the token of the user it acts as. SilverBullet's refusals are
 // kept as they are (status and text) so that the tools can pass them through.
 
@@ -15,11 +15,20 @@ export type SbFile = {
 
 export type SpaceConfig = { readOnly: boolean; spacePrefixes: string[] };
 
+/** The newest commit of a space's history (null: none yet) and the paths that differ from it on disk. */
+export type RevisionLog = { mode: string; head: string | null; uncommitted: string[] };
+
 /** The major release of a version string (`3.0.0-0-g0f9b90bb-…`); null when it names none. */
 export function majorOf(version: string | null): number | null {
   const m = /^v?(\d+)\.\d/.exec(version ?? "");
   return m ? Number(m[1]) : null;
 }
+
+/**
+ * The longest a call to SilverBullet's file, configuration, ping and revision API may take, answer
+ * included; past it the call fails as one that got no answer (status 0), and what needed it is refused.
+ */
+export const SB_FETCH_TIMEOUT_MS = 30_000;
 
 export class SbError extends Error {
   readonly status: number;
@@ -108,9 +117,12 @@ const encodePath = (path: string) => path.split("/").map(encodeURIComponent).joi
 
 export class SilverBullet {
   readonly url: string;
+  /** `SB_FETCH_TIMEOUT_MS`, shorter in tests. */
+  private readonly timeoutMs: number;
 
-  constructor(url: string) {
+  constructor(url: string, timeoutMs = SB_FETCH_TIMEOUT_MS) {
     this.url = url;
+    this.timeoutMs = timeoutMs;
   }
 
   private headers(token: string, extra: Record<string, string> = {}): Record<string, string> {
@@ -121,7 +133,7 @@ export class SilverBullet {
     const url = path === null ? `${this.url}/${space}/.config` : `${this.url}/${space}/.fs${path === "" ? "" : "/" + encodePath(path)}`;
     let r: Response;
     try {
-      r = await fetch(url, { ...init, headers: this.headers(token, init.headers) });
+      r = await fetch(url, { signal: AbortSignal.timeout(this.timeoutMs), ...init, headers: this.headers(token, init.headers) });
     } catch (e) {
       throw new SbError(0, space, path, "", { cause: e });
     }
@@ -143,7 +155,7 @@ export class SilverBullet {
     let r: Response;
     let body: string;
     try {
-      r = await fetch(`${this.url}/${space}/.ping`, { headers: this.headers(token) });
+      r = await fetch(`${this.url}/${space}/.ping`, { headers: this.headers(token), signal: AbortSignal.timeout(this.timeoutMs) });
       body = await r.text();
     } catch (e) {
       throw new SbError(0, space, null, "", { cause: e });
@@ -155,6 +167,46 @@ export class SilverBullet {
   async list(token: string, space: string): Promise<SbFile[]> {
     const r = await this.call(token, space, "");
     return (await r.json()) as SbFile[];
+  }
+
+  /**
+   * The space's revision history as SilverBullet documents it (`GET /.revisions/`, docs: Integrations/HTTP API,
+   * *Revisions*; needs Write): the newest commit and the paths that differ from it on disk right now
+   * (`uncommitted`, untracked files included). null when the space keeps no history (404).
+   */
+  async revisionLog(token: string, space: string): Promise<RevisionLog | null> {
+    const r = await this.revisions(token, space, "?limit=1");
+    if (r === null) return null;
+    const json = (await r.json()) as { mode?: unknown; commits?: Array<{ rev?: unknown }>; uncommitted?: Array<{ path?: unknown }> };
+    const head = Array.isArray(json.commits) && typeof json.commits[0]?.rev === "string" ? json.commits[0].rev : null;
+    const uncommitted = Array.isArray(json.uncommitted) ? json.uncommitted.map((f) => f.path).filter((p): p is string => typeof p === "string") : [];
+    return { mode: typeof json.mode === "string" ? json.mode : "", head, uncommitted };
+  }
+
+  /**
+   * The paths that changed from the commit `rev` to what is on disk (`GET /.revisions/?rev=<rev>&to=WORKING`),
+   * tracked files only. null when the space keeps no history, or no longer has that commit (404).
+   */
+  async revisionRange(token: string, space: string, rev: string): Promise<string[] | null> {
+    const r = await this.revisions(token, space, `?rev=${encodeURIComponent(rev)}&to=WORKING`);
+    if (r === null) return null;
+    const json = (await r.json()) as { files?: Array<{ path?: unknown }> };
+    return Array.isArray(json.files) ? json.files.map((f) => f.path).filter((p): p is string => typeof p === "string") : [];
+  }
+
+  private async revisions(token: string, space: string, query: string): Promise<Response | null> {
+    let r: Response;
+    try {
+      r = await fetch(`${this.url}/${space}/.revisions/${query}`, { headers: this.headers(token), signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch (e) {
+      throw new SbError(0, space, ".revisions/", "", { cause: e });
+    }
+    if (r.status === 404) {
+      await r.body?.cancel();
+      return null;
+    }
+    if (!r.ok) throw new SbError(r.status, space, ".revisions/", await r.text());
+    return r;
   }
 
   async read(token: string, space: string, path: string): Promise<{ etag: string | null; body: Buffer; contentType: string }> {

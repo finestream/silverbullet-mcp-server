@@ -16,17 +16,23 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { AccessList, Right, Rights, Subject } from "./access.ts";
 import { hidingPlaces, pageNameOf, renderersWithoutRead, rightsText, rowRules } from "./access.ts";
 import type { Allowlist } from "./filter/allowlist.ts";
-import { codePlaces, describe, isCodePlace, TRANSCLUSION_RULE, type Verdict } from "./filter/filter.ts";
-import { checkPageLimited, CheckTimeout } from "./filter/check.ts";
+import { codePlaces, describe, FileIndex, isCodePlace, transclusionTargets, TRANSCLUSION_RULE } from "./filter/filter.ts";
+import { checkShownLimited, CheckTimeout, type ShownVerdict } from "./filter/check.ts";
+import { leftOut, showAsText, type AsText } from "./filter/shown.ts";
+import { describeExotic, findExotic, type ExoticFinding } from "./filter/exotic.ts";
+import { Follower, RefusedVariable, Unfollowable, type FollowDeps, type Followed } from "./follow.ts";
 import type { Credential } from "./credentials.ts";
 import { diffOf, prepareEdits, type Edit } from "./edit.ts";
 import { formatProposal, outsideProposalFolders, type Proposal } from "./proposal.ts";
 import { RuntimeError, SbError, SilverBullet, type SbFile } from "./sb.ts";
-import type { State } from "./state.ts";
-import { judgeLoads, judgeScreen, RenderTimeout, type Loads, type Renderer, type VerifyScreen } from "./render.ts";
+import { codeHashes, type State } from "./state.ts";
+import type { VariableContext } from "./filter/variables.ts";
+import { judgeLoads, judgeScreen, PARAGRAPHS_INDEXED, RenderTimeout, type Guard, type Loads, type Renderer, type RuntimeFacts, type VerifyScreen } from "./render.ts";
 import { NEVER_WRITTEN_TYPES, type Config } from "./config.ts";
 import type { Log } from "./log.ts";
 import { matchAll, MatchTimeout, type MatchItem } from "./match.ts";
+import { unescapeIndexed } from "./escape.ts";
+import { addedNames, holdsDollar, namesWithDollar } from "./filter/names.ts";
 
 /** A revision as the tools show it: SilverBullet's content revision, an ETag, without its quotation marks (`sha256:<hex>`); a weak ETag is left as it is. */
 export const revisionOf = (etag: string | null): string | null => (etag === null || etag.startsWith("W/") ? etag : etag.replace(/^"(.*)"$/, "$1"));
@@ -49,6 +55,8 @@ export type Context = {
   log: Log;
   cache: Cache;
   renderer: Renderer;
+  /** The check on change (src/changes.ts), run before every render; absent in tests that render nothing. */
+  changes?: { current(space: string): Promise<unknown>; settled?(space: string): Promise<void> };
 };
 
 /** A refusal by one of the server's own controls; the message says which. */
@@ -121,6 +129,14 @@ export function normalizeName(filename: string): string {
   return last.includes(".") ? name : `${name}.md`;
 }
 
+/** Why names with `$` are refused in agent writes (src/filter/names.ts). */
+const NAME_REASON = "SilverBullet keeps page names and link targets as they are in its index, also where it escapes other values, and a page that lists them shows them as Markdown, where `${…}` is evaluated, even when two names each hold half of it (docs/security.md, section 5)";
+
+/** Refuses a file name with `$` that an agent's write would create or move a page to. */
+export function nameRule(file: string, what: string, outcome: string) {
+  if (holdsDollar(file)) throw new Refusal("write-filter", `Refused by the write filter: ${what} "${file}" holds \`$\`; a name written by an agent may not hold it. ${NAME_REASON}. ${outcome}`);
+}
+
 const SPACE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const REGEX_LIMIT = 300;
 /** The answer for a transclusion that is not the path of a file and may stand for a hidden one: the same whether there is one or not. */
@@ -155,8 +171,21 @@ async function matchingNames(re: { pattern: string; flags: string }, files: SbFi
   return new Set(results.filter((r) => r.count > 0).map((r) => r.id));
 }
 
+/** The constructs of a refusal (src/filter/exotic.ts), at most a few of each kind, with the count of the rest. */
+function exoticList(found: readonly ExoticFinding[]): string {
+  const shown = found.slice(0, 8).map(describeExotic);
+  return found.length > shown.length ? `${shown.join("; ")}; and ${found.length - shown.length} more` : shown.join("; ");
+}
+
+/** What a written page transcludes (the files each transclusion may stand for), and whether it does so by position or line. */
+type Transcludes = { targets: string[]; cuts: boolean };
+const NONE: Transcludes = { targets: [], cuts: false };
+
+/** A page as the server writes it: CRLF line breaks become LF (src/filter/exotic.ts); a lone CR stays, and is refused. */
+export const normaliseLineBreaks = (text: string): string => text.replace(/\r\n/g, "\n");
+
 export function registerTools(server: McpServer, ctx: Context) {
-  const { user, sb, acl, subjects, allow, config, state, log, cache, renderer } = ctx;
+  const { user, sb, acl, subjects, allow, config, state, log, cache, renderer, changes } = ctx;
   const token = user.token;
 
   const resolveSpace = (space: string | undefined): string => {
@@ -196,6 +225,13 @@ export function registerTools(server: McpServer, ctx: Context) {
   };
   const listing = async (space: string): Promise<SbFile[]> => cache.listing(user.user, space) ?? (await freshListing(space));
 
+  /** The context of the page variables and of the names in code, with the roots compared against a listing taken now (State.currentVariableContext). */
+  const variables = async (space: string) => {
+    const files = await freshListing(space);
+    const hashes = await codeHashes(files, async (file) => (await sb.read(token, space, file)).body);
+    return state.currentVariableContext(space, files, hashes);
+  };
+
   /** The files of a space the user may read. */
   const visible = async (space: string) => (await listing(space)).filter((f) => rightsOn(space, f.name).has("r"));
 
@@ -231,19 +267,27 @@ export function registerTools(server: McpServer, ctx: Context) {
   /**
    * The write filter on the page that would result (docs/security.md, section 5): no code, and no
    * transclusion of a page that the writer, or a user who may render this page, may not read. The
-   * check runs in a worker with a time limit; a page it cannot decide in time is refused too.
+   * check runs in a worker with a time limit; a page it cannot decide in time is refused too. A page
+   * that holds a construct on which SilverBullet and the filter may read code differently
+   * (src/filter/exotic.ts) is refused, naming it; with `baseline`, the page before an edit, only for
+   * what the edit adds. Returns the files the page's transclusions may stand for, which `written` records.
    */
-  const checkContent = async (space: string, file: string, content: string, outcome = "Nothing was written.") => {
-    if (!file.toLowerCase().endsWith(".md") || isCodePlace(pageNameOf(file), state.libraryOnly(space))) return;
+  const checkContent = async (space: string, file: string, content: string, outcome = "Nothing was written.", baseline?: string): Promise<Transcludes> => {
+    if (!file.toLowerCase().endsWith(".md") || isCodePlace(pageNameOf(file), state.libraryOnly(space))) return NONE;
     const page = pageNameOf(file);
+    // Link targets with `$` the write adds; those the page held before (an edit) are left as they are.
+    const names = addedNames(namesWithDollar(content), baseline === undefined ? [] : namesWithDollar(baseline));
+    if (names.length) {
+      throw new Refusal("write-filter", `Refused by the write filter: the page would hold a link target with \`$\` (${names.map((n) => `line ${n.line}: ${n.name}`).join("; ")}); a link target written by an agent may not hold it. ${NAME_REASON}. ${outcome}`);
+    }
     // SilverBullet takes a target that is not the path of a file for one whose path ends in it (FileIndex). Whether
     // such a file exists where the writer may not read is not told: what the access list leaves room for is refused.
     const files = new Set(content.includes("![[") ? (await freshListing(space)).map((f) => f.name) : []);
     const renderers = subjects.filter((s) => acl.rights(s.user, s.groups, space, page).has("x"));
     const mayHide = hidingPlaces(acl, [user, ...renderers], space);
-    let verdict: Verdict;
+    let verdict: ShownVerdict;
     try {
-      verdict = await checkPageLimited(content, allow, {
+      verdict = await checkShownLimited(content, page, allow, {
         page,
         denied(path, lookup) {
           const what = `${space}/${pageNameOf(path)}`;
@@ -253,27 +297,45 @@ export function registerTools(server: McpServer, ctx: Context) {
           if (lookup && !files.has(path) && mayHide(path)) return INEXACT;
           return null;
         },
-      });
+      }, config.checkTimeout, await variables(space), baseline);
     } catch (e) {
-      if (e instanceof CheckTimeout) throw new Refusal("write-filter", `Refused by the write filter: ${e.message}. ${outcome} Split the page, or simplify its Markdown (docs/security.md, section 5).`);
+      if (e instanceof CheckTimeout) throw new Refusal("write-filter", `Refused by the write filter: ${e.message}. ${outcome} Split the page, or simplify it (docs/security.md, section 5).`);
       throw e;
     }
-    if (verdict.ok) return;
-    const code = verdict.violations.filter((v) => v.rule !== TRANSCLUSION_RULE);
-    const transclusions = verdict.violations.filter((v) => v.rule === TRANSCLUSION_RULE);
+    if (verdict.ok && verdict.exotic.length === 0) {
+      const index = new FileIndex(files);
+      const targets = new Set<string>();
+      for (const t of verdict.transclusions) {
+        for (const target of transclusionTargets(t.raw, page, t.image)) {
+          targets.add(target.path);
+          if (target.lookup) for (const other of index.others(target.path)) targets.add(other);
+        }
+      }
+      // A transclusion by position or line the page held before (an edit adds none): what it transcludes may be shown cut.
+      return { targets: [...targets], cuts: findExotic(content, {}).found.some((x) => x.id === "partial-transclusion") };
+    }
+    const code = verdict.findings.filter((v) => v.rule !== TRANSCLUSION_RULE);
+    const transclusions = verdict.findings.filter((v) => v.rule === TRANSCLUSION_RULE);
     const parts: string[] = [];
     if (code.length) parts.push(`the page would hold code (${code.map(describe).join("; ")})`);
+    if (verdict.exotic.length) parts.push(`the page would hold what agents may not write, because SilverBullet and the filter may read it differently (${exoticList(verdict.exotic)})`);
     if (transclusions.length) parts.push(`the page would transclude what its reader may not read (${transclusions.map(describe).join("; ")})`);
     const rules: string[] = [];
-    if (code.length) rules.push("no code fences, no function definitions or assignments, calls only to allowed functions");
+    if (code.length) rules.push("no code fences, no function definitions or assignments, calls only to allowed functions, and only text the filter can check completely, in expressions, code and data alike");
+    if (verdict.exotic.length) rules.push("none of the constructs named");
     if (transclusions.length) rules.push("no transclusion of a page or file that the writer, or a user who may render the page, may not read");
     throw new Refusal("write-filter", `Refused by the write filter: ${parts.join("; and ")}. ${outcome} Pages outside ${codePlaces(state.libraryOnly(space))} are data: ${rules.join("; ")} (docs/security.md, section 5).`);
   };
 
-  /** After a write or delete through the server: the listing is stale, the page's findings go, and a render waits for the index to hold the change. */
-  const written = (space: string, file: string, deleted = false) => {
+  /**
+   * After a write or delete through the server: the listing is stale, the page's findings go, what it
+   * transcludes now is recorded (`transcludes`, from `checkContent`), and a render waits for the index to hold the change.
+   */
+  const written = (space: string, file: string, deleted = false, transcludes: Transcludes = NONE) => {
     cache.invalidate(user.user, space);
-    state.dropFindings(space, pageNameOf(file), deleted ? file : undefined);
+    state.dropFindings(space, pageNameOf(file), deleted ? file : undefined, deleted ? [] : transcludes.targets, !deleted && transcludes.cuts);
+    // The libraries' roots, which the page variables and names in code are judged against, are read again by the next scan.
+    if (isCodePlace(pageNameOf(file), false)) state.libraryChanged(space);
     if (file.endsWith(".md")) state.recordWrite(space, pageNameOf(file));
   };
 
@@ -289,12 +351,12 @@ export function registerTools(server: McpServer, ctx: Context) {
    */
   const createFile = async (space: string, file: string, body: string | Buffer, overwrite: boolean, exists: string, opts: { control?: Control; outcome?: string } = {}) => {
     checkFileType(file);
-    if (typeof body === "string") await checkContent(space, file, body, opts.outcome);
+    const transcludes = typeof body === "string" ? await checkContent(space, file, body, opts.outcome) : NONE;
     const r = await sb.write(token, space, file, body, overwrite ? {} : { ifNoneMatch: "*" }).catch((e) => {
       if (e instanceof SbError && e.status === 412 && !overwrite) throw new Refusal(opts.control ?? "revision", exists);
       throw e;
     });
-    written(space, file);
+    written(space, file, false, transcludes);
     return r;
   };
 
@@ -578,8 +640,9 @@ export function registerTools(server: McpServer, ctx: Context) {
       serving(s);
       const file = normalizeName(filename);
       notReportPage(file);
+      nameRule(file, "the name", "Nothing was written.");
       need(s, file, "w");
-      const body = encoding === "base64" ? Buffer.from(content, "base64") : content;
+      const body = encoding === "base64" ? Buffer.from(content, "base64") : file.toLowerCase().endsWith(".md") ? normaliseLineBreaks(content) : content;
       const r = await createFile(s, file, body, overwrite, `${file} already exists in ${s}. Use edit-note, or overwrite=true.`);
       return result({ space: s, filename: file, revision: revisionOf(r.etag), overwrite }, `Created ${s}/${file} (revision ${revisionOf(r.etag)})`);
     }),
@@ -629,9 +692,10 @@ export function registerTools(server: McpServer, ctx: Context) {
       } catch (e) {
         throw new Refusal("input", (e as Error).message);
       }
+      if (file.toLowerCase().endsWith(".md")) prepared = { ...prepared, content: normaliseLineBreaks(prepared.content) };
       const changed = prepared.content !== original.text;
       if (prepared.content.length > PAGE_LIMIT) throw new Refusal("input", `The page would be longer than ${PAGE_LIMIT} characters. Nothing was written.`);
-      if (changed) await checkContent(s, file, prepared.content);
+      const transcludes = changed ? await checkContent(s, file, prepared.content, undefined, original.text) : NONE;
       const { diff, truncated } = diffOf(file, original.text, prepared.content);
       let revision: string | null = revisionOf(original.etag);
       if (!dryRun && changed) {
@@ -640,7 +704,7 @@ export function registerTools(server: McpServer, ctx: Context) {
           throw e;
         });
         revision = revisionOf(w.etag);
-        written(s, file);
+        written(s, file, false, transcludes);
       }
       const data = { space: s, filename: file, dryRun, changed, applied: !dryRun && changed, replacements: prepared.counts, previousRevision: revisionOf(original.etag), revision, diff, diffTruncated: truncated };
       return result(data, `${dryRun ? "Preview" : changed ? "Edited" : "Unchanged"}: ${s}/${file}${!dryRun && changed ? ` (revision ${revision})` : ""}\n${diff}${truncated ? "\n[Diff truncated]" : ""}`);
@@ -704,6 +768,7 @@ export function registerTools(server: McpServer, ctx: Context) {
     const file = normalizeName(args.filename);
     proposable(s, file, "The target");
     const proposal = normalizeName(`${config.proposalsDir}${args.name.replace(/^\/+/, "")}`);
+    nameRule(proposal, "the proposal name", PROPOSED);
     if (!proposal.endsWith(".md")) throw new Refusal("input", `The proposal name "${args.name}" ends in a file extension; give a page name without a dot in its last part. ${PROPOSED}`);
     notReportPage(proposal);
     need(s, file, "r");
@@ -775,7 +840,7 @@ export function registerTools(server: McpServer, ctx: Context) {
       }
       if (prepared.content === original.text) throw new Refusal("input", `The edits change nothing. ${PROPOSED}`);
       if (prepared.content.length > PAGE_LIMIT) throw new Refusal("input", `The page would be longer than ${PAGE_LIMIT} characters. ${PROPOSED}`);
-      await checkContent(s, file, prepared.content, PROPOSED);
+      await checkContent(s, file, prepared.content, PROPOSED, original.text);
       const { diff, truncated } = diffOf(file, original.text, prepared.content);
       const proposalRevision = await writeProposal(s, proposal, { action: "edit", target: page, revision, reason: args.reason, group: args.group, edits: args.edits as Edit[] });
       const data = { space: s, proposal: pageNameOf(proposal), action: "edit", target: page, targetRevision: revision, revision: proposalRevision, replacements: prepared.counts, diff, diffTruncated: truncated };
@@ -821,6 +886,7 @@ export function registerTools(server: McpServer, ctx: Context) {
     tool("propose-move", async (args) => {
       const { s, file, page, proposal, original, revision } = await proposalStart(args);
       const to = normalizeName(args.newName);
+      nameRule(to, "the new name", PROPOSED);
       proposable(s, to, "The new name");
       if (to === file) throw new Refusal("input", `The new name is the page's name. ${PROPOSED}`);
       // Whether a page exists is told only where the user may read.
@@ -833,7 +899,7 @@ export function registerTools(server: McpServer, ctx: Context) {
         },
       );
       if (taken) throw new Refusal("input", `${s}/${pageNameOf(to)} exists already; a move cannot replace a page. ${PROPOSED}`);
-      await checkContent(s, to, original.text, PROPOSED);
+      await checkContent(s, to, original.text, PROPOSED, original.text);
       // the page as it will stand under its new name: all of it added
       const { diff, truncated } = diffOf(to, "", original.text);
       const proposalRevision = await writeProposal(s, proposal, { action: "move", target: page, to: pageNameOf(to), revision, reason: args.reason, group: args.group });
@@ -842,33 +908,233 @@ export function registerTools(server: McpServer, ctx: Context) {
     }),
   );
 
-  /** What both render tools check before the runtime is touched: served, a page, `x`, no scan findings in the space, and the page exists. */
+  /** What both render tools check before the runtime is touched: served, a page, `x`, no blocking scan findings in the space, and the page exists. */
   const renderable = async (sp: string | undefined, filename: string) => {
     const s = resolveSpace(sp);
     serving(s);
     const file = normalizeName(filename);
     if (!file.toLowerCase().endsWith(".md")) throw new Refusal("file-type", `Refused by the file-type rule: only pages (.md) are rendered; "${file}" is another file type. Use read-note.`);
     need(s, file, "x");
-    const block = state.renderBlock(s);
+    // Pages changed outside the server since the last check are checked first, so that what they hold counts for this render.
+    if (changes) {
+      try {
+        await changes.current(s);
+        // A change in the libraries found: every page is judged again first, or the render is refused.
+        await changes.settled?.(s);
+      } catch (e) {
+        throw new Refusal("render-block", `Rendering is refused in space "${s}" for now: the check of pages changed outside the server failed (${(e as Error).message}), so what the space holds is not known. Call again; read and write are not affected (docs/security.md, section 7).`);
+      }
+    }
+    // Findings that only an escaped index makes harmless are judged on the runtime's turn (prepareShown).
+    const block = state.renderBlock(s, true);
     if (block) throw new Refusal("render-block", block);
     // The source read first: SilverBullet's own 403/404 for the page come back here, before a browser starts.
-    await sb.read(token, s, file);
-    return { s, file, page: pageNameOf(file) };
+    const read = await sb.read(token, s, file);
+    return { s, file, page: pageNameOf(file), source: read.body.toString("utf8") };
+  };
+
+  /**
+   * The write filter and the rule on the page itself (docs/security.md, section 12): anything the
+   * filter refuses where other pages show it too refuses the render, and so does a page variable it
+   * refuses, which SilverBullet 3 evaluates from the stored page. What is left is of scope `page`.
+   */
+  const pageVerdict = async (space: string, page: string, source: string, timeLimitMs: number, context?: VariableContext, indexEscaped = false): Promise<ShownVerdict> => {
+    let verdict: ShownVerdict;
+    try {
+      verdict = await checkShownLimited(source, page, allow, undefined, Math.max(1, timeLimitMs), context ?? (await variables(space)));
+    } catch (e) {
+      if (e instanceof CheckTimeout) throw new Refusal("render-block", `Refused: ${e.message}, so it is not rendered (docs/security.md, section 12). Nothing was returned.`);
+      throw e;
+    }
+    const blocking = verdict.findings.filter((f) => !leftOut(f.scope, indexEscaped));
+    if (blocking.length) {
+      throw new Refusal("render-block", `Refused: the page holds what the write filter refuses where other pages can show it too (${blocking.map(describe).join("; ")}), so it is not rendered. The scan reports it, and blocks rendering in the space until it is fixed; read-note and edit-note still work (docs/security.md, section 12). Nothing was returned.`);
+    }
+    const refusedVariables = verdict.findings.filter((f) => f.variable);
+    if (refusedVariables.length) {
+      throw new Refusal("render-block", `Refused: the page holds a page variable the write filter refuses (${refusedVariables.map(describe).join("; ")}); SilverBullet 3 evaluates it from the stored page whenever the page is rendered, so it cannot be left out. Fix it with read-note and edit-note (docs/security.md, sections 5 and 12). Nothing was returned.`);
+    }
+    return verdict;
+  };
+
+  /** What the follow of a render needs (src/follow.ts): the pages as this user reads them, checked within the time left, by revision through the renderer's cache. */
+  const followDeps = (space: string, context: VariableContext, textOnly: Set<string>): FollowDeps => {
+    return {
+      read: async (file) => {
+        try {
+          const r = await sb.read(token, space, file);
+          return { text: r.body.toString("utf8"), etag: r.etag };
+        } catch (e) {
+          if (e instanceof SbError && (e.status === 404 || e.status === 403)) return null;
+          throw e;
+        }
+      },
+      list: async () => (await freshListing(space)).map((f) => f.name),
+      check: async (source, name, timeLimitMs, file, etag) => {
+        const known = renderer.verdicts.get(space, file, etag, allow, context);
+        if (known) return known;
+        const v = await checkShownLimited(source, name, allow, undefined, timeLimitMs, context);
+        const verdict = { refused: v.findings.length > 0, variable: v.findings.some((f) => f.variable), transclusions: v.transclusions };
+        renderer.verdicts.set(space, file, etag, allow, context, verdict);
+        return verdict;
+      },
+      textOnly,
+      variables: state.variablePages(space),
+      libraryOnly: state.libraryOnly(space),
+    };
+  };
+
+  /** A follow's failure as the refusal of the render. */
+  const followRefusal = (e: unknown): never => {
+    if (e instanceof RefusedVariable) {
+      throw new Refusal("render-block", `Refused: ${e.message}, directly or through other pages; SilverBullet 3 evaluates it from the stored page, so the transclusion cannot be left out. Fix that page with read-note and edit-note (docs/security.md, sections 5 and 12). Nothing was returned.`);
+    }
+    if (e instanceof CheckTimeout || e instanceof Unfollowable) {
+      throw new Refusal("render-block", `Refused: the page's transclusions cannot be followed to their end before the render (${e.message}), so whether they lead to an expression the write filter refuses is not known (docs/security.md, section 12). Nothing was returned.`);
+    }
+    throw e;
+  };
+
+  /**
+   * The page as the render tools may show it (docs/security.md, section 12), decided on the runtime's
+   * turn, after the index wait and within the render's deadline: the page read again, the write filter
+   * and the rule on it, and its transclusions followed to their end (src/follow.ts), all checks of the
+   * follow, and the check of what is left, within one time limit counted from the start (MCP_CHECK_TIMEOUT, and no later than the deadline). A refused
+   * expression in text only this page shows is left out, and so is a transclusion of a page that holds
+   * one, directly or through other pages (`showAsText`); the text that is then expanded is checked and
+   * followed again, and refuses the render unless it passes. While anything is left out, or the space
+   * has such pages, the guard lets the client read this page and the clean pages followed, and nothing
+   * else; after the render, the revisions of those pages are compared with the ones read here.
+   * `screenshot`: nothing may be left out.
+   */
+  const prepareShown = async (space: string, file: string, page: string, deadline: number, screenshot: boolean, runtime: RuntimeFacts) => {
+    // One budget for every check below (MCP_CHECK_TIMEOUT), from now, and no later than the render's deadline.
+    const checkEnd = Math.min(Date.now() + config.checkTimeout, deadline);
+    const left = () => checkEnd - Date.now();
+    // Findings in text other pages reach only through the index: left out only where this runtime's index is verified escaped.
+    const indexEscaped = runtime.indexEscaped;
+    const block = state.renderBlock(space, indexEscaped);
+    if (block) throw new Refusal("render-block", block);
+    const read = await sb.read(token, space, file);
+    const source = read.body.toString("utf8");
+    const context = await variables(space);
+    const verdict = await pageVerdict(space, page, source, left(), context, indexEscaped);
+    const textOnly = state.textOnly(space, indexEscaped);
+    if (screenshot && (verdict.findings.length || textOnly.has(page))) {
+      throw new Refusal("render-block", `Refused: a screenshot cannot show this page: it holds an expression the write filter refuses (${verdict.findings.map(describe).join("; ")}). render-note shows the page without it (docs/security.md, section 12). Nothing was returned.`);
+    }
+    const follower = new Follower(followDeps(space, context, textOnly), { budgetMs: Math.max(1, left()) });
+    let followed: Followed<ShownVerdict["transclusions"][number]>;
+    try {
+      followed = await follower.follow(page, verdict.transclusions);
+    } catch (e) {
+      return followRefusal(e);
+    }
+    if (screenshot && followed.text.length) {
+      throw new Refusal("render-block", `Refused: a screenshot cannot show this page: it transcludes a page that holds an expression the write filter refuses, directly or through other pages. render-note shows the page without it (docs/security.md, section 12). Nothing was returned.`);
+    }
+    const ranges: AsText[] = verdict.findings.map((f) => ({ from: f.from, to: f.to }));
+    const warnings = verdict.findings.map((f) => `Line ${f.line}: an expression the write filter refuses is not shown (${f.rule}: ${f.detail}).`);
+    for (const { transclusion: t, target } of followed.text) {
+      ranges.push({ from: t.from, to: t.to });
+      warnings.push(`Line ${t.line}: the transclusion of ${space}/${pageNameOf(target)} is not shown: that page holds an expression the write filter refuses, or transcludes one that does.`);
+    }
+    const anyText = textOnly.size > 0 || ranges.length > 0;
+    let unscanned = followed.unscanned;
+    let text = source;
+    if (ranges.length) {
+      text = showAsText(source, ranges);
+      // What SilverBullet will expand: it must pass, and its transclusions lead nowhere refused.
+      let again: ShownVerdict;
+      try {
+        again = await checkShownLimited(text, page, allow, undefined, Math.max(1, left()), context);
+      } catch (e) {
+        if (e instanceof CheckTimeout) throw new Refusal("render-block", `Refused: ${e.message}, so it is not rendered (docs/security.md, section 12). Nothing was returned.`);
+        throw e;
+      }
+      let rest: Followed;
+      try {
+        rest = again.findings.length ? { text: [], unscanned: [] } : await follower.follow(page, again.transclusions);
+      } catch (e) {
+        return followRefusal(e);
+      }
+      if (again.findings.length || rest.text.length) {
+        throw new Refusal("render-block", `Refused: the page cannot be shown without what the write filter refuses on it: what is left still holds it (docs/security.md, section 12). Fix the page with read-note and edit-note. Nothing was returned.`);
+      }
+      unscanned = [...new Set([...unscanned, ...rest.unscanned])].sort();
+    }
+    if (unscanned.length && anyText) {
+      throw new Refusal("render-block", `Refused: the page transcludes ${unscanned.length} page(s) in ${codePlaces(state.libraryOnly(space))}, directly or through other pages, which the write filter does not judge, while the space has pages whose refused expressions render-note leaves out; where such a page leads is not known before the render (docs/security.md, section 12). Nothing was returned.`);
+    }
+    const visited = await follower.visited();
+    // Always a guard, which records what the client reads and refuses the pages the follow found refused. While anything
+    // is left out, the client reads this page and the pages the follow checked, and no other page. Otherwise templates,
+    // the editor's own pages and Linked Mentions read pages no follow sees, and the render check alone holds for them.
+    const guard: Guard = {
+      block: [...new Set([...[...textOnly].map((p) => `${p}.md`), ...visited.refused])].filter((f) => f !== file),
+      only: anyText ? [...new Set([file, ...visited.checked.map((c) => c.file)])] : null,
+    };
+    const revisions: Array<{ file: string; etag: string | null }> = [{ file, etag: read.etag }, ...visited.checked.map(({ file, etag }) => ({ file, etag })), ...visited.missing.map((f) => ({ file: f, etag: null }))];
+    /** After the render: every page it was allowed to read, and every page that was missing, as it was when it was checked. */
+    const after = async () => {
+      const changed: string[] = [];
+      for (const r of revisions) {
+        const now = await sb.read(token, space, r.file).then(
+          (x) => x.etag ?? "",
+          (e) => {
+            if (e instanceof SbError && (e.status === 404 || e.status === 403)) return null;
+            throw e;
+          },
+        );
+        if (now !== r.etag) changed.push(r.file);
+      }
+      if (changed.length) {
+        throw new Refusal("render-check", `Refused by the render check: ${changed.length} page(s) the render could read changed between their check and the end of the render, so what it showed is not what was checked. Nothing was returned; call again (docs/security.md, section 12).`);
+      }
+    };
+    /**
+     * While the render runs (the guard records the client's reads): every page the client read was at the
+     * revision it was checked at. A page changed and changed back in between is caught when the client read
+     * it while it was changed.
+     */
+    const checkRead = (loads: Loads) => {
+      if (!loads.read || loads.readMalformed) throw new Refusal("render-check", `Refused by the render check: cannot verify what the render loaded (the revisions of the pages it read were not recorded). Nothing was returned (docs/security.md, section 12).`);
+      const checked = new Map(revisions.map((r) => [r.file, r.etag]));
+      const changed = [...new Set(loads.read.filter((r) => checked.has(r.file) && checked.get(r.file) !== r.etag).map((r) => r.file))];
+      if (changed.length) {
+        throw new Refusal("render-check", `Refused by the render check: ${changed.length} page(s) the render read were not at the revision they were checked at, so what it showed is not what was checked. Nothing was returned; call again (docs/security.md, section 12).`);
+      }
+    };
+    // With the index verified escaped, an indexed paragraph shows a left-out expression as text, so `index.paragraph.all` does not matter.
+    return { text, warnings, asText: ranges.length > 0, guard, probeParagraphs: anyText && !indexEscaped, refused: guard.block, textOnly, after, checkRead };
   };
 
   /**
    * The render check (docs/security.md, section 12): what the render loaded, judged against the
    * caller's `r` rights before anything is returned. Fails closed when the loads cannot be trusted.
+   * A page that holds an expression the render leaves out, or transcludes one, may be loaded by no
+   * render but its own: the guard refuses such reads (`refused`), and one it refused, or one that
+   * landed all the same, refuses the result.
    */
-  const verifyLoads = (space: string, file: string) => (loads: Loads) => refuseLoads(space, judgeLoads(loads, file, (f) => rightsOn(space, f).has("r")));
+  const verifyLoads = (space: string, file: string, refused: readonly string[], textOnly: ReadonlySet<string>) => (loads: Loads) => refuseLoads(space, judgeLoads(loads, file, (f) => rightsOn(space, f).has("r")), shownElsewhere(file, loads, refused, textOnly));
 
-  const refuseLoads = (space: string, { blind, denied }: { blind: string | null; denied: string[] }) => {
+  /** The files of `loads`, `file` excepted, that hold an expression the render leaves out or transclude one: loaded, or refused by the guard. */
+  const shownElsewhere = (file: string, loads: Loads, refused: readonly string[], textOnly: ReadonlySet<string>) => {
+    const lower = new Set(refused.map((f) => f.toLowerCase()));
+    const isText = (f: string) => f !== file && f.toLowerCase().endsWith(".md") && (textOnly.has(pageNameOf(f)) || lower.has(f.toLowerCase()));
+    return [...new Set([...loads.files.filter(isText), ...(loads.blocked ?? []).filter(isText)])];
+  };
+
+  const refuseLoads = (space: string, { blind, denied }: { blind: string | null; denied: string[] }, asText: string[] = []) => {
     if (blind) {
       throw new Refusal("render-check", `Refused by the render check: cannot verify what the render loaded (${blind}). Nothing was returned. SilverBullet's client may have changed how it reads pages; operator: see docs/security.md, section 12, and the release checks.`);
     }
     if (denied.length) {
       const list = denied.map((f) => `${space}/${pageNameOf(f)}: user "${user.user}" has no "r"`).join("; ");
       throw new Refusal("render-check", `Refused by the render check: the render loaded what its reader may not read (${list}). Nothing was returned. A render shows what SilverBullet lets this user see; this server returns it only when the access list lets the user read it (docs/security.md, section 12).`);
+    }
+    if (asText.length) {
+      throw new Refusal("render-check", `Refused by the render check: the render tried to load ${asText.length} page(s) that hold an expression the write filter refuses, or transclude a page that does; only render-note of such a page shows it, without that expression. Nothing was returned (docs/security.md, section 12).`);
     }
   };
 
@@ -877,10 +1143,10 @@ export function registerTools(server: McpServer, ctx: Context) {
    * the shown page uses are returned for redaction; on the last look, anything left to redact refuses.
    */
   const verifyScreen =
-    (space: string, file: string): VerifyScreen =>
+    (space: string, file: string, refused: readonly string[], textOnly: ReadonlySet<string>): VerifyScreen =>
     (seen, last) => {
       const j = judgeScreen(seen, file, (f) => rightsOn(space, f).has("r"));
-      refuseLoads(space, j);
+      refuseLoads(space, j, shownElsewhere(file, seen.loads, refused, textOnly));
       const left = [...j.redact.font, ...j.redact.style, ...j.redact.image];
       if (last && left.length) {
         const list = left.map((f) => `${space}/${pageNameOf(f)}`).join(", ");
@@ -889,7 +1155,24 @@ export function registerTools(server: McpServer, ctx: Context) {
       return j.redact;
     };
 
-  const RENDER_COMMON = "Needs the x right; pages (.md) only; refused while the scan has findings in the space. For reading only: it returns no revision; edits are always based on read-note's source and its revision. The first call starts a headless browser for this user and space inside SilverBullet (about 200 MiB, kept until SilverBullet restarts), later calls are fast. Runs with the user's full SilverBullet rights;";
+  /**
+   * A render or screenshot, with the paragraph probe's error (render.ts) turned into a refusal. The
+   * pages are counted, not named: the caller may not be allowed to read them; the report page names them.
+   */
+  const rendered = async <T>(space: string, run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (e) {
+      if (e instanceof RuntimeError && e.message.includes(PARAGRAPHS_INDEXED)) {
+        const n = state.shownAsText(space).size;
+        const which = n > 0 ? `${n} page(s) hold an expression render-note leaves out (the scan or the check on change found them)` : "the page rendered holds an expression render-note leaves out, or transcludes a page that does";
+        throw new Refusal("render-block", `Rendering is blocked in space "${space}": ${which}, and the space indexes every paragraph (index.paragraph.all), or the setting cannot be read, so other pages can show it too. Operator: read the report page "${state.reportPage}" in that space, then fix those pages or turn the setting off (docs/security.md, section 12).`);
+      }
+      throw e;
+    }
+  };
+
+  const RENDER_COMMON = "Needs the x right; pages (.md) only; refused while the scan has findings in the space that block rendering. An expression the write filter refuses, in text only its page shows, is left out by render-note, with a fixed text in its place and a warning; a screenshot of such a page is refused. For reading only: it returns no revision; edits are always based on read-note's source and its revision. The first call starts a headless browser for this user and space inside SilverBullet (about 200 MiB, kept until SilverBullet restarts), later calls are fast. Runs with the user's full SilverBullet rights;";
   const QUERY_RULES = "Query results come from SilverBullet's index; rows of pages the user has no r on are left out, best-effort (code in Library/ can read the index past the filter).";
   const RENDER_RULES = `${RENDER_COMMON} the result is refused when the render loaded a page or file (a transclusion, an image) the user has no r on in the access list. ${QUERY_RULES}`;
   const SCREENSHOT_RULES = `${RENDER_COMMON} the result is refused when the page shows a page or other file (a transclusion) the user has no r on in the access list. A font, stylesheet or image the user has no r on is left out instead, with a warning: a substitute font, SilverBullet's default theme (space styles off) or a placeholder image. ${QUERY_RULES}`;
@@ -906,10 +1189,34 @@ export function registerTools(server: McpServer, ctx: Context) {
       },
     },
     tool("render-note", async ({ space: sp, filename }) => {
-      const { s, file, page } = await renderable(sp, filename);
-      const r = await renderer.render(user, s, page, verifyLoads(s, file), rowRules(acl, user.user, user.groups, s));
-      const data = { space: s, filename: file, content: r.markdown, totalCharacters: r.markdown.length, loaded: r.loaded, warnings: r.warnings, queuedMs: r.queuedMs, indexWaitMs: r.indexWaitMs, rebooted: r.rebooted };
-      return result(data, r.markdown + (r.warnings.length ? `\n\n[Warning: ${r.warnings.join(" ")}]` : ""));
+      const { s, file, page, source } = await renderable(sp, filename);
+      // Before the runtime is touched: what refuses the render whatever the page transcludes.
+      await pageVerdict(s, page, source, config.checkTimeout, undefined, true);
+      const r = await rendered(s, () =>
+        renderer.render(
+          user,
+          s,
+          page,
+          async (deadline, runtime) => {
+            const shown = await prepareShown(s, file, page, deadline, false, runtime);
+            return {
+              input: { text: shown.text, probeParagraphs: shown.probeParagraphs, guard: shown.guard },
+              verify: (loads) => {
+                verifyLoads(s, file, shown.refused, shown.textOnly)(loads);
+                shown.checkRead(loads);
+              },
+              after: shown.after,
+              data: { warnings: shown.warnings, asText: shown.asText },
+            };
+          },
+          rowRules(acl, user.user, user.groups, s),
+        ),
+      );
+      const warnings = [...(r.prepared?.warnings ?? []), ...r.warnings];
+      // Values from the index come escaped (src/escape.ts); the agent gets them as text, with `$`.
+      const markdown = unescapeIndexed(r.markdown);
+      const data = { space: s, filename: file, content: markdown, totalCharacters: markdown.length, loaded: r.loaded, shownAsText: r.prepared?.asText ?? false, warnings, queuedMs: r.queuedMs, indexWaitMs: r.indexWaitMs, rebooted: r.rebooted };
+      return result(data, markdown + (warnings.length ? `\n\n[Warning: ${warnings.join(" ")}]` : ""));
     }),
   );
 
@@ -927,8 +1234,31 @@ export function registerTools(server: McpServer, ctx: Context) {
       },
     },
     tool("screenshot-note", async ({ space: sp, filename, selector, fullPage }) => {
-      const { s, file, page } = await renderable(sp, filename);
-      const r = await renderer.screenshot(user, s, page, { selector, fullPage }, verifyScreen(s, file), rowRules(acl, user.user, user.groups, s));
+      const { s, file, page, source } = await renderable(sp, filename);
+      // The editor shows the stored page: what render-note leaves out cannot be left out of it.
+      const pre = await pageVerdict(s, page, source, config.checkTimeout, undefined, true);
+      if (pre.findings.length || state.textOnly(s).has(page)) {
+        throw new Refusal("render-block", `Refused: a screenshot cannot show this page: it holds an expression the write filter refuses, or transcludes a page that does${pre.findings.length ? ` (${pre.findings.map(describe).join("; ")})` : ""}. render-note shows it without that expression (docs/security.md, section 12). Nothing was returned.`);
+      }
+      const r = await rendered(s, () =>
+        renderer.screenshot(
+          user,
+          s,
+          page,
+          { selector, fullPage },
+          async (deadline, runtime) => {
+            const shown = await prepareShown(s, file, page, deadline, true, runtime);
+            const screen = verifyScreen(s, file, shown.refused, shown.textOnly);
+            const verify: VerifyScreen = (seen, last) => {
+              const todo = screen(seen, last);
+              shown.checkRead(seen.loads);
+              return todo;
+            };
+            return { input: { probeParagraphs: shown.probeParagraphs, guard: shown.guard }, verify, after: shown.after };
+          },
+          rowRules(acl, user.user, user.groups, s),
+        ),
+      );
       const data = { space: s, filename: file, mimeType: "image/png", bytes: r.png.length, width: r.width, height: r.height, selector: selector ?? null, fullPage, loaded: r.loaded, redacted: r.redacted, warnings: r.warnings, queuedMs: r.queuedMs, indexWaitMs: r.indexWaitMs, rebooted: r.rebooted };
       return {
         content: [

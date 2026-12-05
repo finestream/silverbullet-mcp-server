@@ -70,3 +70,14 @@ test("check: a short limit refuses a page the default limit accepts; checks queu
   assert.equal(after.status, "fulfilled");
   assert.ok((after as PromiseFulfilledResult<{ ok: boolean }>).value.ok);
 });
+
+test("check: the rule runs through the same worker, with the time limit as its only limit", async () => {
+  const allow = shippedAllowlist();
+  const checker = new Checker();
+  const j = await checker.judge("# Title\n\n${1 + 1}\n", "Notes/Page", allow);
+  assert.equal(j.refused, false);
+  assert.equal(j.directives, 1);
+  await assert.rejects(checker.judge(slow(20_000), "Notes/Slow", allow, 50), CheckTimeout);
+  // The worker is replaced and answers again.
+  assert.equal((await checker.judge("${1 + 1}\n", "Notes/Page", allow)).directives, 1);
+});

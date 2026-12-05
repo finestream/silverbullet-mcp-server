@@ -93,6 +93,8 @@ What the minimal list shows: pages of a typical space need `index.*` (every quer
 
 **Answer.** 6.9 ms per 50 KB page (median of 50 runs; min 6.6, max 9.1), of which 3.4 ms is the Markdown parse. The page: 1 837 lines, 306 `${` occurrences, 204 checked directives (the rest sit in code spans and blocks), tables, lists, a `lua` fence. Sequential estimate for 3 000 such pages: 21 s; real pages are smaller and carry few directives, so a scan of a few thousand pages is seconds, not minutes. The release check `06-cost` takes the measurement on every run (Apple silicon, Node 26). No measurement of memory.
 
+The check of what a page shows (`src/filter/rule.ts`) runs after the filter in the same worker, within what is left of the same time limit (`MCP_CHECK_TIMEOUT`, shipped 2 s; its only limit). Timed over two real spaces of about 550 pages each: the slowest page took 74 ms.
+
 ## 6. Where a directive ends
 
 SilverBullet's inline parser gets the text of one block and looks for the end of a `${` there. 2.12.1 counts braces, whatever they stand in. 3.0.0 does not count braces in Lua strings, long brackets and comments, and falls back to counting all of them when the body does not scan as Lua (`client/space_lua/directive_scan.ts`); in a table cell `\|` stands for `|`.

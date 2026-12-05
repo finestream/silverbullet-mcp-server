@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { sb, T, S, V3, until } from "../lib/env.ts";
 import { checkPage, FileIndex } from "../../src/filter/filter.ts";
 import { shippedAllowlist } from "../../src/filter/allowlist.ts";
+import { guardBeginJs, guardEndJs, luaString, type Guard } from "../../src/render.ts";
 
 const TARGET = "Transcluded/Deep";
 const MARKER = "marker-transcluded";
@@ -251,4 +252,42 @@ test("loads: a navigation to a page that does not exist shows an empty editor an
   await show(BLANK);
   await new Promise((r) => setTimeout(r, 2000));
   assert.equal((await sb.read(T.admin, S.gamma, `${BLANK}.md`)).status, 404, "the blank page was created");
+});
+
+test("guard: the client of the release reads pages with the window's fetch, looked up at each call, for markdown.expandMarkdown and for editor.navigate: the server's guard refuses the read and the target's text is not shown", async () => {
+  await sb.write(T.admin, S.gamma, `${PAGE}.md`, `shown-top\n\n![[${TARGET}]]\n`);
+  await sb.write(T.admin, S.gamma, `${TARGET}.md`, `${MARKER}-top\n`);
+  const begin = (guard: Guard | null) => sb.lua(T.alice, S.gamma, `return js.window.eval(${luaString(guardBeginJs(S.gamma, guard))})`);
+  const blocked = async () => JSON.parse(String((await sb.lua(T.alice, S.gamma, `return js.window.eval("JSON.stringify(window.__sbmcpBlocked || [])")`)).result)) as string[];
+  try {
+    await show(BLANK);
+    // The control: without a guard the expansion shows the target.
+    await begin(null);
+    const open = String((await sb.lua(T.alice, S.gamma, `return markdown.expandMarkdown(space.readPage(${JSON.stringify(PAGE)}))`)).result);
+    assert.ok(open.includes(MARKER), open);
+    await begin({ block: [], only: [`${PAGE}.md`] });
+    const r = await sb.lua(T.alice, S.gamma, `return markdown.expandMarkdown(space.readPage(${JSON.stringify(PAGE)}))`);
+    const guarded = String(r.result ?? r.error);
+    assert.ok(!guarded.includes(MARKER), `the expansion still shows the target: ${guarded}`);
+    assert.deepEqual([...new Set(await blocked())], [`${TARGET}.md`]); // SilverBullet 3 tries twice
+    // The read that passed is recorded with the revision the server gives the page (src/sb.ts reads the same headers).
+    const recorded = JSON.parse(String((await sb.lua(T.alice, S.gamma, `return js.window.eval("JSON.stringify(window.__sbmcpRead || null)")`)).result)) as Array<[string, string | null]>;
+    const stored = await sb.read(T.admin, S.gamma, `${PAGE}.md`);
+    const revision = stored.headers.get("x-silverbullet-revision") ?? stored.etag;
+    assert.ok(revision, "the server gives no revision");
+    assert.ok(recorded.some(([f, e]) => f === `${PAGE}.md` && e === revision), `the page's read is not recorded with its revision: ${JSON.stringify(recorded)}, ${revision}`);
+    await begin({ block: [`${TARGET}.md`], only: null });
+    await clearReads();
+    await show(PAGE);
+    await settled();
+    assert.ok((await blocked()).includes(`${TARGET}.md`), "editor.navigate read the target past the guard");
+    assert.ok(!(await shownText()).includes(MARKER), "the editor shows the target");
+    // The client's meta read of the target (X-Get-Meta, SilverBullet 2) passes the guard and returns no content.
+    const withContent = await sb.lua(T.alice, S.gamma, `return tostring(js.window.eval([[JSON.stringify(performance.getEntriesByType("resource").filter((e) => e.decodedBodySize > 0).map((e) => decodeURIComponent(new URL(e.name).pathname)))]]))`);
+    assert.ok(!(JSON.parse(String(withContent.result)) as string[]).includes(`/gamma/.fs/${TARGET}.md`), "the target's content was read over HTTP all the same");
+  } finally {
+    await sb.lua(T.alice, S.gamma, `return js.window.eval(${luaString(guardEndJs(null))})`);
+    await show(BLANK);
+    await sb.remove(T.admin, S.gamma, `${PAGE}.md`);
+  }
 });

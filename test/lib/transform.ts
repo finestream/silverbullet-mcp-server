@@ -2,6 +2,8 @@
 // variants the checks compare it with. CONFIG pages for the test space are
 // built from these.
 
+import { readFileSync } from "node:fs";
+
 /** The shipped block, verbatim as in docs/security.md. A check asserts that. */
 export const SHIPPED_TRANSFORM = `-- Shipped with the MCP server. Keep verbatim; the server checks for it at start.
 local function confine(o)
@@ -38,6 +40,11 @@ tag.define { name = "space-lua", transform = confine }
 tag.define { name = "space-style", transform = confine }`;
 
 export const SECRET = "CONFIG-SECRET-4711";
+
+/** The page of SilverBullet 3's index-time transform, as library/IndexEscape.md ships it (docs/security.md, section 10). */
+export function escapePage(): string {
+  return readFileSync(new URL("../../library/IndexEscape.md", import.meta.url), "utf8");
+}
 
 export type ConfigVariant = "shipped" | "none" | "variantA" | "dropConfig";
 

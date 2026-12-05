@@ -80,6 +80,52 @@ test("index: items are indexed by default, Library pages included; space.readPag
   assert.ok(src.includes(SECRET), "CONFIG's source is readable");
 });
 
+test("index: page text reaches the index only from the first top-level paragraph (relation snippets) and from the blocks the write filter takes as indexed (section 6)", async (t) => {
+  // Each marker stands in a block that shown.ts takes as held by the page alone, except the first paragraph.
+  const pages: Record<string, string> = {
+    "SnippetCheck/Relations": "---\nrecipients: [x]\nauthors: [y]\n---\n# Head snipmarkheader\n\nsnipmarkfirst one\n\nsnipmarksecond two\n\n> snipmarkquote three\n\n```\nsnipmarkfence\n```\n",
+    "SnippetCheck/Plain": "snipmarkplainfirst\n\nsnipmarkplainsecond\n\n> snipmarkplainquote\n",
+  };
+  for (const [name, text] of Object.entries(pages)) {
+    const r = await sb.write(T.alice, S.alpha, `${name}.md`, text);
+    assert.ok([200, 201, 204].includes(r.status), `${name}: ${r.status}`);
+  }
+  try {
+    await sleep(4000);
+    const r = await sb.lua(T.alice, S.alpha, `
+local names, seen, rows = {"page", "paragraph", "relation", "link", "item", "task", "header", "anchor", "tag", "data", "table", "aspiring-page", "mention"}, {}, {}
+for _, o in ipairs(query[[from o = index.tag("tag")]]) do names[#names + 1] = o.name end
+for _, name in ipairs(names) do
+  if not seen[name] then
+    seen[name] = true
+    local ok, objects = pcall(function() return query[[from o = index.tag(name)]] end)
+    if ok then
+      for _, o in ipairs(objects) do
+        if o.page == "SnippetCheck/Relations" or o.page == "SnippetCheck/Plain" or o.name == "SnippetCheck/Relations" or o.name == "SnippetCheck/Plain" then
+          rows[#rows + 1] = {tag = name, o = o}
+        end
+      end
+    end
+  end
+end
+return rows`);
+    const rows = (r.result ?? []) as Array<{ tag: string; o: unknown }>;
+    assert.ok(Array.isArray(rows) && rows.some((x) => x.tag === "page"), JSON.stringify(r.error ?? r.raw));
+    const found = new Map<string, Set<string>>();
+    const walk = (tag: string, key: string, v: unknown) => {
+      if (typeof v === "string") for (const m of v.match(/snipmark[a-z]+/g) ?? []) found.set(m, (found.get(m) ?? new Set()).add(`${tag}.${key}`));
+      else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(tag, key ? `${key}.${k}` : k, x);
+    };
+    for (const row of rows) walk(row.tag, "", row.o);
+    t.diagnostic(`markers in the index: ${JSON.stringify([...found].map(([m, w]) => `${m} in ${[...w].join(", ")}`))}`);
+    // A header is indexed whole (shown.ts never takes a heading as local); the first paragraph is a relation snippet on 3.
+    const allowed = new Set(["snipmarkheader", "snipmarkfirst", "snipmarkplainfirst"]);
+    assert.deepEqual([...found.keys()].filter((m) => !allowed.has(m)), [], "text indexed from a block the write filter takes as local");
+  } finally {
+    for (const name of Object.keys(pages)) await sb.remove(T.alice, S.alpha, `${name}.md`);
+  }
+});
+
 test("transform: with the shipped block, outside space-lua and space-style objects are indexed with their code replaced and never load", { skip: ONLY_2 }, async () => {
   const s = await state();
   assert.equal(s.transformStored, true, "config.tags[space-lua] holds the transform");

@@ -17,7 +17,6 @@ export const SHIPPED_ALLOWLIST: readonly string[] = [
   "index.data",
   "index.describeSchema",
   "index.documents",
-  "index.extractFrontmatter",
   "index.getObjectByRef",
   "index.headers",
   "index.isAvailable",
@@ -95,6 +94,20 @@ export const REVIEWED_MEMBERS: readonly string[] = [
   "spacelua.baseUrl",
   // search: ranks the rows it is given
   "search.rank",
+];
+
+/**
+ * Globals of 2.12.1 and 3.0.0 that are neither never allowed nor shipped: plain Lua, pure helpers and
+ * the standard library's data tables. Not on the shipped allowlist; an operator may add them after
+ * audit. With NEVER_ALLOWED and the allowlist they are every global of the release, which the release
+ * check `test/checks/08-api.test.ts` asserts; a page variable may not take one of these names
+ * (docs/security.md, section 5, *Page variables*). `index`, `template`, `identity` and `journal` have never-allowed
+ * members and are covered by those.
+ */
+export const HARMLESS_GLOBALS: readonly string[] = [
+  "_VERSION", "assert", "error", "pcall", "xpcall", "print", "type", "tostring", "tonumber", "select", "next", "pairs", "ipairs", "each", "some",
+  "string", "table", "math", "encoding", "crypto", "date", "yaml", "jsonschema", "language", "icon",
+  "templates", "tags", "widgets", "formatMarkdownTable", "nodeParentOfType",
 ];
 
 const REVIEWED = new Set(REVIEWED_MEMBERS);

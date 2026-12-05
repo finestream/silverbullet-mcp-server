@@ -19,7 +19,6 @@ index.contentPages
 index.data
 index.describeSchema
 index.documents
-index.extractFrontmatter
 index.getObjectByRef
 index.headers
 index.isAvailable

@@ -10,23 +10,11 @@
 import test, { before } from "node:test";
 import assert from "node:assert/strict";
 import { sb, T, S, V3 } from "../lib/env.ts";
-import { NEVER_ALLOWED, REVIEWED_MEMBERS } from "../../src/filter/allowlist.ts";
+import { HARMLESS_GLOBALS, NEVER_ALLOWED, REVIEWED_MEMBERS } from "../../src/filter/allowlist.ts";
 
 before(async () => {
   await sb.runtimeReady(T.alice, S.alpha);
 });
-
-/**
- * Globals of 2.12.1 and 3.0.0 that are neither never allowed nor shipped: plain Lua, pure helpers and
- * the standard library's data tables. Not on the shipped allowlist; an operator may add them
- * after audit. Reviewed with the never-allowed list (docs/security.md, section 6).
- */
-const HARMLESS_GLOBALS = [
-  "_VERSION", "assert", "error", "pcall", "xpcall", "print", "type", "tostring", "tonumber", "select", "next", "pairs", "ipairs", "each", "some",
-  "string", "table", "math", "encoding", "crypto", "date", "yaml", "jsonschema", "language", "icon",
-  "templates", "tags", "widgets", "formatMarkdownTable", "nodeParentOfType",
-  // `index`, `template`, `identity` and `journal` have never-allowed members and are covered by those.
-];
 
 /** Globals the test fixtures define (test/seed): Library/Mine and the outside pages. */
 const FIXTURE_GLOBALS = ["mylib_fn", "outside_marker", "inert_marker", "comment_marker"];
@@ -95,7 +83,7 @@ test("api: every global of the release's Lua environment is classified (never al
   assert.ok(globals.includes("os") && globals.includes("space") && globals.includes("index"), `the environment is the full one: ${globals.join(", ")}`);
   const known = new Set([...NEVER_ROOTS, ...DOTTED_ROOTS, ...HARMLESS_GLOBALS, ...FIXTURE_GLOBALS]);
   const unknown = globals.filter((g) => !known.has(g));
-  assert.deepEqual(unknown, [], "new globals in this release: review each and add it to NEVER_ALLOWED (src/filter/allowlist.ts) or to HARMLESS_GLOBALS here, and to docs/security.md section 6");
+  assert.deepEqual(unknown, [], "new globals in this release: review each and add it to NEVER_ALLOWED or to HARMLESS_GLOBALS (src/filter/allowlist.ts), and to docs/security.md section 6");
   // The never-allowed roots that exist in this release; the ones that do not are kept against a release that adds them.
   const absent = NEVER_ROOTS.filter((n) => !globals.includes(n));
   const ofTheOther = V3 ? [] : ["auth", "oauth", "object", "pageVars", "objectForm", "sbShare", "theme", "markupBar"];

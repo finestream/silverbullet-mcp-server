@@ -23,7 +23,7 @@ SilverBullet runs code from content: every Space Lua block and every `${…}` ex
 
 ## Posture
 
-The server ships strict: a deny-by-default access list, a write filter on every write with an allowlist of the functions a page may call, a scan of the space in report-only mode, an index-time transform in `CONFIG` (SilverBullet 2; 3 needs none) that keeps blocks outside `CONFIG` and `Library/` from loading, a refusal to serve while any of these is missing, and no rendering in a space where the scan has findings. Every part but the last two can be relaxed (write access to `Library/`, more allowlist entries, more file types, scan off or in quarantine mode), and the server reports a relaxed setting once at start, in its log and on its report page in the space ([docs/security.md](docs/security.md), section 11). The rules, the defaults that enforce them, and what relaxing each one accepts are in [docs/space-guidelines.md](docs/space-guidelines.md); how the controls work is in [docs/security.md](docs/security.md).
+The server ships strict: a deny-by-default access list, a write filter on every write with an allowlist of the functions a page may call, a scan of the space in report-only mode, an index-time transform (on SilverBullet 2 in `CONFIG`, keeping blocks outside `CONFIG` and `Library/` from loading; on 3 in `Library/`, storing `$` escaped in the index so that a value a query shows runs nothing), a refusal to serve while any of these is missing, and no rendering in a space where the scan has findings. Every part but the last two can be relaxed (write access to `Library/`, more allowlist entries, more file types, scan off or in quarantine mode), and the server reports a relaxed setting once at start, in its log and on its report page in the space ([docs/security.md](docs/security.md), section 11). The rules, the defaults that enforce them, and what relaxing each one accepts are in [docs/space-guidelines.md](docs/space-guidelines.md); how the controls work is in [docs/security.md](docs/security.md).
 
 ## Status
 
@@ -40,8 +40,8 @@ The server in `src/` serves the thirteen tools below as the authenticated user, 
 | [`docs/space-guidelines.md`](docs/space-guidelines.md) | Conventions a space follows when this server guards it |
 | [`docs/proposals.md`](docs/proposals.md) | Design of change proposals: tools with which an agent proposes a change to a page it may not write, and the library with which a person reviews and applies it |
 | [`docs/facts/`](docs/facts) | Measured behaviour of SilverBullet 2.12.1 and 3.0.0 that the security model rests on |
-| [`src/`](src) | The server: `main.ts` (entry, `--scan`, `--hash`), `config.ts` (the environment, the watched configuration files), `server.ts` (HTTP, auth), `oauth.ts` and `cf-access.ts` (the two verifiers, sharing `jwt.ts`), `tools.ts` (the tools), `sb.ts` (SilverBullet's file, configuration and Runtime APIs), `filter/` (the write filter on the vendored parser, its worker, the allowlist), `access.ts`, `credentials.ts`, `scan.ts` (the scan and the report page), `state.ts` (the refuse-to-serve and render-block state), `render.ts` (the render path over the Runtime API, the render check), `edit.ts`, `match.ts` (user regexes in a worker), `log.ts`; unit tests beside the code |
-| [`library/`](library) | The *Proposals* library: `Proposals.md` is the page to install as `Library/Finestream/Proposals`, from the Library Manager (the repository index of [finestream/silverbullet-libraries](https://github.com/finestream/silverbullet-libraries) links to it, so *Library: Update* takes a new version), built from `library/src/` by `npm run build:library` (CI checks that it is up to date); its documentation and configuration are on that page |
+| [`src/`](src) | The server: `main.ts` (entry, `--scan`, `--hash`), `config.ts` (the environment, the watched configuration files), `server.ts` (HTTP, auth), `oauth.ts` and `cf-access.ts` (the two verifiers, sharing `jwt.ts`), `tools.ts` (the tools), `sb.ts` (SilverBullet's file, configuration and Runtime APIs), `filter/` (the write filter on the vendored parser, its worker, the allowlist), `access.ts`, `credentials.ts`, `scan.ts` (the scan and the report page), `state.ts` (the refuse-to-serve and render-block state), `render.ts` (the render path over the Runtime API, the render check), `follow.ts` (a page's transclusions followed to their end before a render), `edit.ts`, `match.ts` (user regexes in a worker), `log.ts`; unit tests beside the code |
+| [`library/`](library) | `IndexEscape.md`, the page to install as `Library/Finestream/IndexEscape` in every space on SilverBullet 3 (the index-time transform, [docs/security.md](docs/security.md), section 10; then `Space: Reindex` in every client). The *Proposals* library: `Proposals.md` is the page to install as `Library/Finestream/Proposals`, from the Library Manager (the repository index of [finestream/silverbullet-libraries](https://github.com/finestream/silverbullet-libraries) links to it, so *Library: Update* takes a new version), built from `library/src/` by `npm run build:library` (CI checks that it is up to date); its documentation and configuration are on that page |
 | [`config/`](config) | The shipped allowlist and examples of the credentials file, the access list and the allowed-files list |
 | [`test/`](test) | The release checks (a compose test instance, a bootstrap through the admin API, one check per assumption, a report per SilverBullet version) and, in `test/server/`, the server's integration tests against the same instance; in `test/library/`, the tests of the Proposals library in a browser client (`npm run test:library`) |
 | [`scripts/acceptance.ts`](scripts/acceptance.ts) | The acceptance test of a running server, from any machine that reaches it (*Acceptance test* below) |
@@ -50,7 +50,7 @@ The server in `src/` serves the thirteen tools below as the authenticated user, 
 
 ## Run
 
-Needs Node.js 24 or newer (it runs the `.ts` files directly) and a SilverBullet instance in multi-space mode, 2.12 or 3.0 (tested on 2.12.1 and 3.0.0).
+Needs Node.js 24 or newer (it runs the `.ts` files directly) and a SilverBullet 3.x instance in multi-space mode (tested on 3.0.0); SilverBullet 2 is not supported.
 
 ```sh
 npm install
@@ -59,7 +59,7 @@ MCP_CREDENTIALS_FILE=./secrets/credentials MCP_CONFIG_DIR=./config SB_URL=http:/
 
 The server listens on `PORT` (default 4000): `POST /mcp` is the MCP endpoint (streamable HTTP, stateless, bearer in the `Authorization` header), `GET /healthz` the health check, and, with OAuth configured, `GET /.well-known/oauth-protected-resource` its metadata. Clients that speak only stdio reach it through [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) with the bearer as a header. The image does the same: see [compose.example.yaml](compose.example.yaml).
 
-Two more modes: `node src/main.ts --scan` runs one scan over the guarded spaces and exits with 1 on findings (the installation step of [docs/security.md](docs/security.md), section 7); `printf '%s' "$SECRET" | node src/main.ts --hash` prints the SHA-256 of a client secret for the credentials file.
+Two more modes: `node src/main.ts --scan` runs one scan over the guarded spaces and exits with 1 on findings that block rendering or serving, 0 when the only findings are left out of renders (the installation step of [docs/security.md](docs/security.md), section 7); `printf '%s' "$SECRET" | node src/main.ts --hash` prints the SHA-256 of a client secret for the credentials file.
 
 ## Clients
 
@@ -109,7 +109,7 @@ MCP_URL=https://mcp.example.org/mcp MCP_BEARER=… MCP_RAW_PAGE="A page with que
 
 ## Configuration
 
-Four files, the last optional, and a few variables. The files are re-read when they change; a `SIGHUP` re-reads them and runs a scan.
+Four files, the last optional, and a few variables. The files are re-read when they change, and a change runs a full scan; a `SIGHUP` re-reads them and runs a full scan.
 
 | File | Variable | What |
 |---|---|---|
@@ -126,7 +126,9 @@ Four files, the last optional, and a few variables. The files are re-read when t
 | `MCP_SPACES` | all the scan user can see | The spaces to guard, comma-separated |
 | `MCP_SCAN_USER` | `scan` | The technical user of the scan ([docs/security.md](docs/security.md), section 7): the credentials-file line that holds its token |
 | `MCP_FILE_TYPES` | `.md` | The file types the server writes ([docs/security.md](docs/security.md), section 5) |
-| `MCP_SCAN_INTERVAL` | `15m` | Time between scans (`0`: at start and on `SIGHUP` only) |
+| `MCP_CHECK_INTERVAL` | `15s` | Time between checks on change: each guarded space's file listing is compared with what was checked, and new or changed pages are checked; one also runs before every render (`0`: before renders only; above `30s` is reported as a relaxed setting) ([docs/security.md](docs/security.md), section 7) |
+| `MCP_SCAN_INTERVAL` | `1h` | Time between full scans of a space that keeps a revision history (`0`: at start, after a configuration change and on `SIGHUP` only); a full scan reads every page and checks those whose content or context changed |
+| `MCP_SCAN_INTERVAL_NO_HISTORY` | `15m` | Time between full scans of a space without a revision history, at most `MCP_SCAN_INTERVAL` |
 | `MCP_SCAN_MODE` | `report` | `report` or `quarantine` ([docs/security.md](docs/security.md), section 7) |
 | `MCP_REPORT_PAGE` | `MCP Server` | The report page of every guarded space, written at this page name; a path such as `Space/MCP Server` puts it in a folder ([docs/security.md](docs/security.md), section 8) |
 | `MCP_PROPOSALS_DIR` | `Proposals/` | The folder the proposal tools write to; the same folder as `proposalPrefix` in the library's configuration ([docs/proposals.md](docs/proposals.md), section 4) |
@@ -135,6 +137,8 @@ Four files, the last optional, and a few variables. The files are re-read when t
 | `MCP_RENDER_PARALLEL` | `4` | Runtime API calls in flight at once, over all users and spaces (*Rendering* below) |
 | `MCP_RENDER_TIMEOUT` | `90s` | The most a `render-note` or `screenshot-note` call may take, queue and index wait included |
 | `MCP_INDEX_WAIT` | `5s` | How long a render waits for the runtime's index to hold a page written through the server before it reboots the runtime ([docs/security.md](docs/security.md), section 12) |
+| `MCP_DECLARED_PLUGS` | none | Plugs SilverBullet does not ship that the operator declares, separated by commas: the path of each `.plug.js` in the space, optionally `=` and the fence languages its code widgets render, separated by spaces (`Library/a/search.plug.js, Library/b/diagram.plug.js=plantuml`). A declared plug is taken to register no custom syntax. Any other plug leaves the libraries' code widgets and syntax unknown, and code on pages is then judged like text. Reported as a relaxed setting ([docs/security.md](docs/security.md), section 5, *Exotic constructs*) |
+| `MCP_CHECK_TIMEOUT` | `2s` | The most the write filter may take on one page, the check of what the page shows included; the only limit of that check, in writes, the scan and the render tools; in a render it covers the page and every page its transclusions reach together. At most `10s`; a value above `2s` is reported as a relaxed setting. A page it cannot decide within it is refused (writes) or a finding (scan) ([docs/security.md](docs/security.md), section 5) |
 | `MCP_LOG_LEVEL` | `info` | `info` or `debug`; the log is JSON lines on stdout |
 | `MCP_OAUTH_ISSUER`, `MCP_OAUTH_RESOURCE` | none | Both set: the server verifies OAuth access tokens of that issuer for that resource URL, beside static bearers ([docs/oauth.md](docs/oauth.md)) |
 | `MCP_OAUTH_JWKS_URL`, `MCP_OAUTH_USER_CLAIM`, `MCP_OAUTH_SCOPES` | from the issuer; `preferred_username`; none | Where the issuer's keys are, which claim names the user, which scopes a token must carry |
@@ -156,7 +160,7 @@ None writes the target: each writes one proposal page, `<MCP_PROPOSALS_DIR><name
 
 ## Rendering
 
-`read-note` returns a page's source, as stored, with its `revision`; `render-note` returns the page as the user sees it, with `${…}` expressions, `query[[…]]` results (as HTML tables), templates and transclusions evaluated; `screenshot-note` returns a PNG of the page as SilverBullet's editor shows it. Both render tools go through SilverBullet's Runtime API as the calling user, need the `x` right in the access list, render pages (`.md`) only, return no `revision` (edits are always based on `read-note`), are refused in a space where the scan has findings, and return nothing when the render loaded a page or file the user has no `r` on (a transclusion, an image), which the server reads off the runtime's browser after the fact. How they work, the queue per `(user, space)`, the wait for the runtime's index after a write and the `system.reboot()` fallback: [docs/architecture.md](docs/architecture.md), section 5, and [docs/security.md](docs/security.md), section 12.
+`read-note` returns a page's source, as stored, with its `revision`; `render-note` returns the page as the user sees it, with `${…}` expressions, `query[[…]]` results (as HTML tables), templates and transclusions evaluated; `screenshot-note` returns a PNG of the page as SilverBullet's editor shows it. Both render tools go through SilverBullet's Runtime API as the calling user, need the `x` right in the access list, render pages (`.md`) only, return no `revision` (edits are always based on `read-note`), are refused in a space where the scan has findings that block rendering, and return nothing when the render loaded a page or file the user has no `r` on (a transclusion, an image), which the server reads off the runtime's browser after the fact. An expression the write filter refuses, in text only its own page shows, does not block the space: `render-note` leaves it out, with a fixed text in its place and a warning, and leaves out a transclusion of its page too; a screenshot of such a page is refused. While a render leaves anything out, SilverBullet's client may read no page but those checked before the render ([docs/security.md](docs/security.md), sections 7 and 12). How they work, the queue per `(user, space)`, the wait for the runtime's index after a write and the `system.reboot()` fallback: [docs/architecture.md](docs/architecture.md), section 5, and [docs/security.md](docs/security.md), section 12.
 
 **Costs.** The first render of a user in a space starts a headless Chrome for that `(user, space)` pair inside the SilverBullet container: about **200 MiB**, plus the space's index; the first call takes 2 s on a tiny space and about 9 s on a space of 1,000 pages (the runtime indexes the space before it answers), later calls tens of milliseconds ([docs/architecture.md](docs/architecture.md), *Findings from the spike*). SilverBullet keeps the runtime until it restarts or an administrator stops it (*Admin → Runtimes*); the server cannot start, stop or count runtimes, and lists the pairs it has used on its report page. Grant `x` only where the SilverBullet container's memory allows one runtime per pair that may render. The Runtime API needs Write access and the per-user *Runtime API* grant in SilverBullet; a read-only member cannot render.
 
@@ -175,7 +179,7 @@ Details, another SilverBullet release and a run without Docker: [test/README.md]
 
 ## Development
 
-The `test` check runs these on Node 24 with Docker Compose (the first job also runs the build and the SilverBullet 2.12 job runs the integration steps on that release, see `.github/workflows/ci.yml`):
+The `test` check runs these on Node 24 with Docker Compose, against SilverBullet 3.0.0, the default image of `test/compose.yaml` (see `.github/workflows/ci.yml`):
 
 ```sh
 npm ci
@@ -186,11 +190,9 @@ docker compose -f test/compose.yaml up -d --wait
 node test/bootstrap.ts
 npm run test:integration
 npm run test:library
-SB_BROWSER=0 node test/run.ts access parser cost api transclusion redaction rows directives
+SB_BROWSER=0 node test/run.ts access index parser cost api transclusion redaction rows directives escape
 docker compose -f test/compose.yaml down -v
 ```
-
-For the SilverBullet 2.12 job, set `SB_IMAGE=ghcr.io/silverbulletmd/silverbullet:2.12.1` and run only the steps from `docker compose … up` on.
 
 ## Licence
 

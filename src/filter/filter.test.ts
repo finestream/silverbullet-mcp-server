@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkPage, codePlaces, FileIndex, findTransclusions, isCodePlace, transclusionTargets } from "./filter.ts";
+import { checkExpression, checkPage, codePlaces, FileIndex, findTransclusions, isCodePlace, transclusionTargets } from "./filter.ts";
 import { cases, matrixReader } from "./cases.ts";
 import { readFileSync } from "node:fs";
 import { compileAllowlist, isNeverAllowed, NEVER_ALLOWED, parseAllowlist, REVIEWED_MEMBERS, SHIPPED_ALLOWLIST, shippedAllowlist, validateAllowlist } from "./allowlist.ts";
@@ -285,4 +285,14 @@ test("code places: Library/ always, CONFIG on SilverBullet 2 only", () => {
   assert.ok(isCodePlace("CONFIG", false) && !isCodePlace("CONFIG", true));
   assert.equal(codePlaces(false), "CONFIG and Library/");
   assert.equal(codePlaces(true), "Library/");
+});
+
+test("filter: an expression with an error node anywhere in its tree is refused as not parsing", () => {
+  const allow = shippedAllowlist();
+  for (const body of ["a ) function", "a } .", "a . (", "a . ]", "a . }", "1 +", "{1, 2"]) {
+    assert.ok(
+      checkExpression(body, allow).some((r) => r.rule === "parse-error"),
+      body,
+    );
+  }
 });

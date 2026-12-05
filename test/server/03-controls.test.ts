@@ -12,7 +12,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startServer, connect, BEARERS, DEFAULT_ACCESS_LIST, credentialsFile, unique, type RunningServer, type McpClient } from "./harness.ts";
 import { sb, T, SB_URL, CONFIG_PAGE, ONLY_2, ONLY_3 } from "../lib/env.ts";
-import { configPage } from "../lib/transform.ts";
+import { configPage, escapePage } from "../lib/transform.ts";
+import { ESCAPE_PAGE } from "../../src/escape.ts";
 import { SHIPPED_ALLOWLIST, compileAllowlist } from "../../src/filter/allowlist.ts";
 import { checkPage } from "../../src/filter/filter.ts";
 
@@ -49,7 +50,7 @@ test("refuse to serve: a space whose CONFIG lacks the transform is refused; the 
   try {
     const r = await bob.call("read-note", { filename: "Secret" });
     assert.equal(r.isError, true);
-    assert.match(r.text, /^Refusing to serve space "beta": the index-time transform is missing from CONFIG or differs from the shipped block\. Operator: add the block/);
+    assert.match(r.text, /^Refusing to serve space "beta": the index-time transform is missing from CONFIG or differs from the shipped block\. Operator: put the block of docs\/security\.md, section 10, verbatim into that page/);
     const alpha = await bob.call("read-note", { space: "alpha", filename: "Rendered" });
     assert.equal(alpha.isError, false, alpha.text);
     await sb.write(T.admin, "beta", "CONFIG.md", configPage("shipped"));
@@ -62,25 +63,33 @@ test("refuse to serve: a space whose CONFIG lacks the transform is refused; the 
   }
 });
 
-test("SilverBullet 3: a space without the transform is served; the report names the release; CONFIG is a page like any other, so code on it is a finding and an agent's write to it is filtered", { skip: ONLY_3 }, async () => {
+test("SilverBullet 3: a space without the escape page is refused and served again once it is back; the report names the release; CONFIG is a page like any other, so code on it is a finding and an agent's write to it is filtered", { skip: ONLY_3 }, async () => {
   await sb.write(T.admin, "beta", `${CONFIG_PAGE}.md`, configPage("none"));
+  assert.equal((await sb.remove(T.admin, "beta", `${ESCAPE_PAGE}.md`)).status, 200);
   const server = await startServer({ accessList: BETA_ACCESS + "bob beta CONFIG rwd\n" });
   const bob = await connect(server.url, BEARERS.bob);
   try {
+    const refused = await bob.call("read-note", { filename: "Secret" });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, new RegExp(`^Refusing to serve space "beta": the index-time transform is missing from ${ESCAPE_PAGE} or differs from the shipped block\\. Operator: put the block of docs/security\\.md, section 10, verbatim into that page`));
+    assert.match((await sb.read(T.admin, "beta", "MCP Server.md")).text, new RegExp(`\\* Index-time transform: \\*\\*missing\\*\\* from \`${ESCAPE_PAGE}\``));
+    await sb.write(T.admin, "beta", `${ESCAPE_PAGE}.md`, escapePage());
+    await server.rescan();
     const r = await bob.call("read-note", { filename: "Secret" });
     assert.equal(r.isError, false, r.text);
     const report = (await sb.read(T.admin, "beta", "MCP Server.md")).text;
     assert.match(report, /\* SilverBullet: `3\.\d+\.\d+/);
-    assert.match(report, /\* Transform block in CONFIG: not needed/);
+    assert.match(report, /\* Index-time transform: present/);
     assert.match(report, /## Findings \(0\)/);
-    const refused = await bob.call("create-note", { filename: "CONFIG", content: "```space-lua\nx = 1\n```\n" });
-    assert.match(refused.text, /^Refused by the write filter: the page would hold code \(line 1, fence: ```space-lua block\)\. Nothing was written\. Pages outside Library\/ are data/);
+    const written = await bob.call("create-note", { filename: "CONFIG", content: "```space-lua\nx = 1\n```\n" });
+    assert.match(written.text, /^Refused by the write filter: the page would hold code \(line 1, fence: ```space-lua block\)\. Nothing was written\. Pages outside Library\/ are data/);
     await sb.write(T.admin, "beta", "CONFIG.md", configPage("shipped"));
     await server.rescan();
     const found = (await sb.read(T.admin, "beta", "MCP Server.md")).text;
     assert.match(found, /## Findings \(1\)/);
     assert.match(found, /\| \[\[CONFIG\]\] \| \d+ \| `fence` \|/);
   } finally {
+    await sb.write(T.admin, "beta", `${ESCAPE_PAGE}.md`, escapePage());
     await sb.remove(T.admin, "beta", "CONFIG.md");
     await bob.close();
     await server.stop();
@@ -167,7 +176,8 @@ test("the technical user is configurable: MCP_SCAN_USER names the credentials li
 
 test("scan findings: rendering is blocked in the space with findings only; read and write are served; a cleaned page lifts the block", async () => {
   const planted = unique("Planted");
-  await sb.write(T.admin, "beta", `${planted}.md`, 'Leak: ${space.readPage("CONFIG")}\n');
+  // An item: blocks rendering in the whole space.
+  await sb.write(T.admin, "beta", `${planted}.md`, '* Leak: ${space.readPage("CONFIG")}\n');
   let server: RunningServer | undefined;
   let bob: McpClient | undefined;
   try {
@@ -175,7 +185,7 @@ test("scan findings: rendering is blocked in the space with findings only; read 
     bob = await connect(server.url, BEARERS.bob);
     const spaces = await bob.call("list-spaces");
     const byName = Object.fromEntries((spaces.data!.spaces as Array<{ space: string; renderBlocked: string | null; refusal: string | null }>).map((s) => [s.space, s]));
-    assert.match(byName.beta.renderBlocked ?? "", /^Rendering is blocked in space "beta": the last scan found 1 finding\(s\) on 1 page\(s\)/);
+    assert.match(byName.beta.renderBlocked ?? "", /^Rendering is blocked in space "beta": the scan or the check on change found 1 finding\(s\) on 1 page\(s\)/);
     assert.match(byName.alpha.renderBlocked ?? "", /^Rendering is blocked in space "alpha"/, "alpha's seed pages hold code on purpose");
     assert.equal(byName.beta.refusal, null, "read and write are still served");
 
@@ -241,17 +251,17 @@ test("CLI scan: `--scan` reports per space and exits 1 with findings; quarantine
   try {
     const report = run({ MCP_SPACES: "alpha,beta" });
     assert.equal(report.code, 1);
-    assert.match(report.err, /- alpha: guarded, transform (present|not-needed), \d+ finding\(s\), 1 non-page file\(s\)/);
-    assert.match(report.err, /- beta: guarded, transform (present|not-needed), 2 finding\(s\)/);
+    assert.match(report.err, /- alpha: guarded, transform present, \d+ finding\(s\), 1 non-page file\(s\)/);
+    assert.match(report.err, /- beta: guarded, transform present, 2 finding\(s\)/);
     assert.match(report.err, new RegExp(`${planted}:3 fence`));
 
     // Limited to beta: alpha's seed pages hold code on purpose and must stay as they are.
     const q = run({ MCP_SCAN_MODE: "quarantine", MCP_SPACES: "beta" });
     assert.equal(q.code, 0, q.err);
     assert.match(q.err, /^Scan of 1 space\(s\)/);
-    assert.match(q.err, /- beta: guarded, transform (present|not-needed), 0 finding\(s\)/);
+    assert.match(q.err, /- beta: guarded, transform present, 0 finding\(s\)/);
     const after = (await sb.read(T.admin, "beta", `${planted}.md`)).text;
-    assert.equal(after, 'Text ${1 + 1}\n\n```lua\nfunction q() end\n```\n\nLeak: `${space.readPage("CONFIG")}` and a `tick`.\n\n#quarantined\n');
+    assert.equal(after, 'Text ${1 + 1}\n\n```lua\nfunction q() end\n```\n\nLeak: `$\\{space.readPage("CONFIG")}` and a `tick`.\n\n#quarantined\n');
   } finally {
     await sb.remove(T.admin, "beta", `${planted}.md`);
     rmSync(dir, { recursive: true, force: true });
@@ -271,7 +281,7 @@ test("scan: a page whose check does not end within the time limit is a finding o
     bob = await connect(server.url, BEARERS.bob);
     const spaces = await bob.call("list-spaces");
     const beta = (spaces.data!.spaces as Array<{ space: string; renderBlocked: string | null }>).find((s) => s.space === "beta")!;
-    assert.match(beta.renderBlocked ?? "", /^Rendering is blocked in space "beta": the last scan found 1 finding\(s\) on 1 page\(s\)/);
+    assert.match(beta.renderBlocked ?? "", /^Rendering is blocked in space "beta": the scan or the check on change found 1 finding\(s\) on 1 page\(s\)/);
     const report = await bob.call("read-note", { filename: "MCP Server" });
     assert.equal(report.isError, false, report.text);
     assert.match(report.data!.content, new RegExp(`\\| \\[\\[${planted}\\]\\] \\| 0 \\| \`timeout\` \\| \`the check took more than 2000 ms: `));

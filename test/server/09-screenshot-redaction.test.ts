@@ -180,6 +180,7 @@ test("redaction: a denied image in the page and a denied font and background of 
       `#sb-main { background-image: url(/gamma/.fs/${DIR}/mark.png); }`,
     ].join("\n"),
   );
+  // Written by another route: the check on change reads it before the render, and an image does not block the space.
   const name = await page(`# Denied picture\n\n![denied](/${DIR}/mark.png)\n\nSome text.\n`);
   for (const round of ["first", "second, from the cache"]) {
     const r = await shot(name);
@@ -216,13 +217,13 @@ test("redaction: a denied stylesheet turns the space styles off for the screensh
   assert.match(await inRuntime(`getComputedStyle(document.getElementById("sb-main")).backgroundImage`), /Redact-ok\.png/, "the space styles are on again in the runtime");
 });
 
-test("redaction: a transclusion of a denied page still refuses, also next to a denied image", async () => {
+test("redaction: a transclusion of a denied page still refuses, also next to a denied image: before the render, since the check on change finds the transclusion; the image alone does not block", async () => {
   await theme("/* no assets */");
   const name = await page(`# Both\n\n![denied](/${DIR}/mark.png)\n\n![[${DIR}/Note]]\n`);
   const r = await alice.call("screenshot-note", { space: "gamma", filename: name });
   assert.equal(r.isError, true, r.text);
-  assert.match(r.text, new RegExp(`^Refused by the render check: the render loaded what its reader may not read \\(gamma/${DIR}/Note: user "alice" has no "r"\\)`));
+  assert.match(r.text, /^Rendering is blocked in space "gamma": the scan or the check on change found 1 transclusion\(s\) of a page that a user who may render there may not read/);
   assert.equal(r.image, undefined);
   const md = await alice.call("render-note", { space: "gamma", filename: name });
-  assert.equal(md.isError, true, "render-note keeps its check");
+  assert.equal(md.isError, true, "render-note is refused as well");
 });
