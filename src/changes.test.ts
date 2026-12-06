@@ -8,6 +8,7 @@ import { SbError, type RevisionLog, type SilverBullet } from "./sb.ts";
 import { shippedAllowlist } from "./filter/allowlist.ts";
 import type { Config } from "./config.ts";
 import type { Log } from "./log.ts";
+import { compileAccessList, parseAccessList } from "./access.ts";
 
 const REFUSED = '${space.writePage("Other", "text")}';
 /** An item is indexed: a finding in it blocks rendering in the space. */
@@ -20,7 +21,7 @@ type File = { text: string; lastModified: number };
 type History = { head: string | null; uncommitted: string[]; range: Map<string, string[]> | null };
 
 /** A space `s` of `files` on SilverBullet 3, with a revision history when `history` is given; the server's scan and check on change over it. */
-function space(initial: Record<string, string>, opts: { history?: History; scanMode?: string } = {}) {
+function space(initial: Record<string, string>, opts: { history?: History; historyError?: () => Error | null; scanMode?: string; accessList?: string; checkTimeout?: number } = {}) {
   const files = new Map<string, File>(Object.entries({ [`${ESCAPE_PAGE}.md`]: `\`\`\`space-lua\n${SHIPPED_ESCAPE}\n\`\`\`\n`, ...initial }).map(([k, v]) => [k, { text: v, lastModified: 1000 }]));
   const reads: string[] = [];
   let reports = 0;
@@ -40,14 +41,15 @@ function space(initial: Record<string, string>, opts: { history?: History; scanM
       report = text;
       return Promise.resolve({ etag: null });
     },
-    revisionLog: (): Promise<RevisionLog | null> => Promise.resolve(opts.history ? { mode: "managed", head: opts.history.head, uncommitted: [...opts.history.uncommitted] } : null),
+    revisionLog: (): Promise<RevisionLog | null> => opts.historyError?.() ? Promise.reject(opts.historyError()!) : Promise.resolve(opts.history ? { mode: "managed", head: opts.history.head, uncommitted: [...opts.history.uncommitted] } : null),
     revisionRange: (_t: string, _s: string, rev: string) => Promise.resolve(opts.history?.range?.get(rev) ?? (opts.history?.range ? null : [])),
   } as unknown as SilverBullet;
   const state = new State("MCP Server", "scan");
   state.allowlist = state.credentials = state.accessList = { ok: true, problems: [] };
   const log = { info() {}, warn() {}, error() {} } as unknown as Log;
-  const config = { spaces: ["s"], reportPage: "MCP Server", scanUser: "scan", scanMode: opts.scanMode ?? "report", scanInterval: 3_600_000, scanIntervalNoHistory: 900_000, checkInterval: 15_000, checkTimeout: 2000 } as unknown as Config;
-  const scanner = new Scanner({ sb, state, config, log, scanToken: () => "t", seedSpaces: () => ["s"], allowlist: shippedAllowlist, allowedFiles: () => [], version: "0" });
+  const config = { spaces: ["s"], reportPage: "MCP Server", scanUser: "scan", scanMode: opts.scanMode ?? "report", scanInterval: 3_600_000, scanIntervalNoHistory: 900_000, checkInterval: 15_000, checkTimeout: opts.checkTimeout ?? 2000 } as unknown as Config;
+  const acl = opts.accessList === undefined ? null : compileAccessList(parseAccessList(opts.accessList).entries);
+  const scanner = new Scanner({ sb, state, config, log, scanToken: () => "t", seedSpaces: () => ["s"], allowlist: shippedAllowlist, allowedFiles: () => [], accessList: () => acl, subjects: () => [{ user: "alice", groups: [] }], version: "0" });
   const scans: string[] = [];
   const check = () => scanner.checkChanges("s", (sp) => scans.push(sp));
   /** A change of the file; `keep`: the time of change stays as it was (a writer that sets it). */
@@ -326,4 +328,76 @@ test("Changes: a caller gets a check that starts after its call; callers meanwhi
   await Promise.all([first, second, third]);
   assert.equal(runs, 2);
   assert.equal(t.s.findings.length, 1, "the change is seen by the check the later callers waited for");
+});
+
+test("a ![[name]] that a file added later may stand for: the unchanged page is checked again, by the check on change and by the full scan", async () => {
+  const accessList = "alice s / rx\nalice s Private/ -\n";
+  for (const by of ["check", "scan"] as const) {
+    const t = space({ "Notes/Page.md": "![[foo]]\n" }, { accessList });
+    await t.scanner.run();
+    assert.equal(t.s.findings.length, 0, by);
+    t.put("Private/foo.md", "secret\n", 5000);
+    if (by === "check") await t.check();
+    else await t.scanner.run();
+    assert.deepEqual(
+      t.s.findings.map((f) => [f.page, f.detail]),
+      [["Notes/Page", "![[foo]]: alice may render this page (x) and may not read Private/foo"]],
+      by,
+    );
+    assert.ok(t.s.pages.get("Notes/Page.md")!.targets.includes("Private/foo.md"), `${by}: the new target is known`);
+    // Nothing changed since: the record stands.
+    t.reads.length = 0;
+    await t.check();
+    assert.ok(!t.reads.includes("Notes/Page.md"), by);
+  }
+});
+
+test("full scan: a page whose check timed out is checked again by the next scan", async () => {
+  const t = space({ "Slow.md": "![a](".repeat(20_000), "Fine.md": "Fine.\n" }, { checkTimeout: 50 });
+  await t.scanner.run();
+  assert.deepEqual(t.s.findings.map((f) => [f.page, f.rule]), [["Slow", "timeout"]]);
+  await t.scanner.run();
+  assert.equal(t.s.pagesSkipped, 1, "only the page that passed is not checked again");
+});
+
+test("check on change: a revision history that fails fails the check (a render is refused); a full scan follows once it answers", async () => {
+  let failing: Error | null = null;
+  const history: History = { head: "a".repeat(40), uncommitted: [], range: new Map([["a".repeat(40), []]]) };
+  const t = space({ "A.md": "# A\n" }, { history, historyError: () => failing });
+  await t.scanner.run();
+  assert.equal(t.s.history, "on");
+  failing = new SbError(503, "s", ".revisions", "unavailable");
+  t.put("A.md", BLOCKING, 5000);
+  await assert.rejects(() => t.check(), /503/);
+  assert.equal(t.s.history, "unknown");
+  assert.deepEqual(t.scans, [], "no full scan while the history fails");
+  failing = null;
+  await t.check();
+  assert.equal(t.s.history, "on");
+  assert.deepEqual(t.scans, ["s"], "the history answers again, with no commit to compare from: a full scan");
+});
+
+test("Changes: a full scan that fails, or is still running, is tried again at the scan interval, not on every tick", async () => {
+  const t = space({ "A.md": "# A\n" });
+  await t.scanner.run();
+  const changes = new Changes({ scanner: t.scanner, state: t.state, config: t.config, log: { info() {}, warn() {}, error() {} } as unknown as Log });
+  let runs = 0;
+  t.scanner.run = () => {
+    runs++;
+    return Promise.reject(new Error("unreachable"));
+  };
+  const last = t.s.lastScan!.getTime();
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+  await changes.tick(last + 899_000);
+  await settle();
+  assert.equal(runs, 0, "not due yet");
+  await changes.tick(last + 900_000);
+  await settle();
+  assert.equal(runs, 1, "due");
+  for (const at of [915_000, 930_000, 1_000_000]) await changes.tick(last + at);
+  await settle();
+  assert.equal(runs, 1, "the failed scan is not tried on every tick");
+  await changes.tick(last + 1_800_000);
+  await settle();
+  assert.equal(runs, 2, "tried again an interval after the last try");
 });
