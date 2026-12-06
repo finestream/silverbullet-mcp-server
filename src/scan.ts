@@ -506,14 +506,12 @@ export class Scanner {
         s.historyBase = null;
       }
     } catch (e) {
-      // The history does not answer (403, 5xx, a timeout): the listing alone, as in a space without
-      // history. With no commit to compare from, the first check that reaches the history again asks for a full scan.
+      // The history does not answer (403, 5xx, a timeout): the check fails, so that a render is refused
+      // rather than judged on the listing alone. With no commit to compare from, the next check asks for a full scan.
       log.warn("check.history.failed", { space, error: (e as Error).message });
       s.history = "unknown";
       s.historyBase = null;
-      suspects.clear();
-      head = null;
-      full = false;
+      throw e;
     }
     // A path the history names anew is read now; one it went on naming since a check read it, a few at a time.
     for (const p of [...s.suspects.keys()]) if (!suspects.has(p)) s.suspects.delete(p);

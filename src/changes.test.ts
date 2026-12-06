@@ -360,7 +360,7 @@ test("full scan: a page whose check timed out is checked again by the next scan"
   assert.equal(t.s.pagesSkipped, 1, "only the page that passed is not checked again");
 });
 
-test("check on change: a revision history that fails does not fail the check; the listing still finds changes, and a full scan follows once it answers", async () => {
+test("check on change: a revision history that fails fails the check (a render is refused); a full scan follows once it answers", async () => {
   let failing: Error | null = null;
   const history: History = { head: "a".repeat(40), uncommitted: [], range: new Map([["a".repeat(40), []]]) };
   const t = space({ "A.md": "# A\n" }, { history, historyError: () => failing });
@@ -368,9 +368,8 @@ test("check on change: a revision history that fails does not fail the check; th
   assert.equal(t.s.history, "on");
   failing = new SbError(503, "s", ".revisions", "unavailable");
   t.put("A.md", BLOCKING, 5000);
-  const r = await t.check();
-  assert.equal(r.history, "unknown");
-  assert.equal(t.s.findings.length, 1, "found through the listing");
+  await assert.rejects(() => t.check(), /503/);
+  assert.equal(t.s.history, "unknown");
   assert.deepEqual(t.scans, [], "no full scan while the history fails");
   failing = null;
   await t.check();
