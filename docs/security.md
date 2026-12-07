@@ -488,3 +488,57 @@ The check also refuses when the client's background synchronisation read a denie
 | Per-page exceptions by tag | The tag is writable by whoever writes the page. |
 | Renaming or deleting foreign files | Invasive; a report and an allow entry suffice. |
 | Code in indexed text taken as code once the index escape is installed (SilverBullet 3: code spans in list items, headings, tables, and in every paragraph with `index.paragraph.all` on) | The escape acts in each client's index, at index time, and the server cannot see that index: one built before the escape page was installed, a page indexed while a client reloads its scripts, or a library that replaces the transform later, keeps the value as written. The filter keeps judging that text, code included (2026-12-05). |
+
+## 14. Residual risk
+
+What sections 4 to 12 leave open, risk by risk, and whether it is accepted, a prerequisite the operator keeps, or a known limit. Assessed 2026-12-05 against SilverBullet 3.0.0; it describes the mitigations of this server as sections 4 to 12 describe them. The dates are those of the decisions.
+
+**What is at stake.** A `${…}` expression on a page is a small Lua program that runs every time the page is shown, with the full rights of whoever shows it: a person in the editor, or the agent's own SilverBullet user in the headless browser of `render-note` and `screenshot-note`. It can read and change every page and write into `Library/`, which SilverBullet runs for everyone as trusted code. Inside SilverBullet the agent's user can read and write the whole space; the access list binds only the server's route (section 4). So the write filter, the scan and the index escape are the only barrier between what an agent writes and code that runs in a person's browser; in an agent's render the protections of section 12 come on top.
+
+**Upstream.** That data becomes code where a page shows it is SilverBullet 3's design, not a bug a release will fix: the 3.0 rework of expression rendering ([silverbulletmd/silverbullet#2190](https://github.com/silverbulletmd/silverbullet/issues/2190)) evaluates `${…}` in query results, table cells, nested and transcluded content, aliases and attribute values, and SilverBullet has no way to escape a directive ([silverbulletmd/silverbullet#1343](https://github.com/silverbulletmd/silverbullet/issues/1343), open since April 2025). As of 2026-12-05 neither the release notes of 3.0.1 nor the open issues show a change here, and there is no security advisory; the release checks of this repository run on 3.0.0.
+
+### 14.1 An agent writes an expression that runs in a person's browser
+
+The write filter judges every `${…}` (section 5), and refuses the exotic constructs on which SilverBullet and the filter could disagree about what is code, so that code on an agent's page is code for SilverBullet too (section 5, *Exotic constructs*, *Code is code*). The list of constructs rests on measurements of the cases where SilverBullet 2.12.1 and 3.0.0 ran a directive that the filter took for code or text (not published in this repository; every such code case needed at least one construct of the list) and, for code widgets, custom syntax, templates and baked sections, on SilverBullet's source alone.
+
+* **Unmeasured variants of the constructs.** The refusals are defined by shape. Confidence that the list covers what was measured is high; that it is complete, medium. Severity: a full takeover of the space. Likelihood: low.
+* **Code in an agent's code block, reached on purpose.** It runs in a person's browser when that person writes a transclusion by position or line into the block (the page is then judged as code again, *Code is code*, from the next check on change, which is after the person's own browser showed it), or uses the agent's page as a template. *Accepted 2026-12-05:* a person does not write a partial transclusion without knowing what it points at, and templates are made and used in `Library/`; an agent cannot create a template page.
+
+### 14.2 Data turns into code in a person's browser
+
+An agent writes what looks like data (frontmatter, a data block, indexed text) and another page shows it, through a query, Linked Mentions or a template over rows. The write filter judges data and indexed text strictly (section 5); the index escape stores `$` as `&#36;` in what the index holds (section 10), so a page that shows the value shows text. Severity: as 14.1. Likelihood: low.
+
+* **What the escape does not reach:** tagged data blocks and names. A `$` in either is refused in agent writes; on pages people wrote, an expression in a tagged data block is a finding that blocks rendering (section 7). Further: an index built before the escape was installed, or a library transform defined after it (section 10, *Not covered*). The write filter keeps judging data and indexed text as if there were no escape (section 13, last row).
+* **Names people wrote.** A page name or link target that holds `${` is listed on the report page but does not block rendering (section 7, *Names*); a page that lists names runs it, in a person's browser and in an agent's render. Open: no decision recorded.
+* **Computed values.** A query that compares or measures a field holding `$` sees `&#36;`: a limit of function, not a risk.
+
+### 14.3 The same data turns into code in an agent's render
+
+As 14.2, in the headless browser, as the agent's user, with whole-space rights; no person's browser is involved. The same layers apply, and on top of them the render protections of section 12 (the follow, the guard, the escape check of the runtime, the comparison of revisions after the render). *Covered by 14.2*: no separate decision; the open item on names applies here too.
+
+### 14.4 An agent's render shows a page that was never checked
+
+A transclusion written in a page is followed and its target checked before the render; after the render every page read is compared with the version checked (section 12).
+
+* **A transclusion an expression builds at render time** is not followed in advance. While nothing in the space is left out of renders, the page it reaches is shown unchecked if it changed outside the server after the check on change that precedes the render, or, in a space without a revision history, by a change that keeps its time and size (found by the full scan only, at most `MCP_SCAN_INTERVAL_NO_HISTORY`; section 7). *Accepted 2026-12-05:* pages written by agents are checked, and persons who change pages outside the server are trusted. Restricting every load instead would break renders of template includes, Linked Mentions and the client's configuration read.
+* **Page variables** may be up to about 0.4 s old in a render, from a version that passed the check (section 12, *After the render*). *Decided 2026-12-05:* no refresh before renders.
+
+### 14.5 Code from another route runs until the check finds it
+
+A page changed outside the server holds an expression the filter would refuse. The check on change finds it before every render and every `MCP_CHECK_INTERVAL`; in a space without a revision history, a change that keeps time and size only at the next full scan (section 7).
+
+* **The writer's own browser, and other open editors,** run it before any check: only agents are protected sooner. *Accepted 2026-12-05:* this model protects against agents; persons are trusted, and attacks from person to person are outside it (section 7).
+* **Write channels that bypass the write filter** must stay closed to agents. *Prerequisite, on every instance:* SilverBullet's own MCP endpoint (`/.mcp`, new in SilverBullet 3) and `/.shell` stay off (off by default as SilverBullet documents them; not asserted by the release checks); the Runtime API is used only by this server, because agents reach SilverBullet only through it and hold no SilverBullet token; no agent holds a person's token. Writes through the remaining channels (API tokens with the `sb` CLI or curl, Git Sync, Desktop Sync) land on disk, where the check on change sees them.
+
+### 14.6 Legitimate content is refused, or renders are blocked
+
+No code runs here; agents and persons lose function. *Accepted 2026-12-05* as the price of the filter:
+
+* An agent's write that holds an exotic construct is refused, with a reason that names it.
+* On a page that holds an exotic construct, and in text the index holds, code is judged as everywhere else: an ordinary snippet that happens to be a Lua call (a JavaScript `${fmt(d)}`) is refused in an agent's write and is a finding on a person's page. Such a finding in running text is left out of renders of its own page; in indexed text it is left out where the runtime's escape is verified and blocks rendering in the space otherwise (section 7).
+
+### 14.7 Not covered
+
+* **Persons.** Persons are trusted; attacks from person to person are outside this model (14.5).
+* **The operator's code.** `Library/` (and `CONFIG` on SilverBullet 2) is never checked: anything there is trusted, including anything that the risks above manage to write there.
+* **Measurements on SilverBullet 3.** Parts of this document and of [facts/](facts/) still cite measurements on 2.12.1; whether each of those claims was measured again on 3.0 is not verified.
