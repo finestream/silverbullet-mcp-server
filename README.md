@@ -46,7 +46,7 @@ The server in `src/` serves the thirteen tools below as the authenticated user, 
 | [`test/`](test) | The release checks (a compose test instance, a bootstrap through the admin API, one check per assumption, a report per SilverBullet version) and, in `test/server/`, the server's integration tests against the same instance; in `test/library/`, the tests of the Proposals library in a browser client (`npm run test:library`) |
 | [`scripts/acceptance.ts`](scripts/acceptance.ts) | The acceptance test of a running server, from any machine that reaches it (*Acceptance test* below) |
 | [`Dockerfile`](Dockerfile), [`compose.example.yaml`](compose.example.yaml) | The image (`node:24-alpine`, non-root) and how to run it next to SilverBullet with secrets from files |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Lint, unit and integration tests, the check and the browser tests of the Proposals library, and a build of the image on every pull request; the image is pushed to `ghcr.io/finestream/silverbullet-mcp-server` on a version tag |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Lint, unit and integration tests, the check and the browser tests of the Proposals library, and a build of the image on every pull request; the image is pushed to `ghcr.io/finestream/silverbullet-mcp-server` on a version tag, as `<version>`, `<major>.<minor>` and `edge` (see *Releases and image labels*); [`promote-latest.yml`](.github/workflows/promote-latest.yml) moves `latest` |
 
 ## Run
 
@@ -163,6 +163,24 @@ None writes the target: each writes one proposal page, `<MCP_PROPOSALS_DIR><name
 `read-note` returns a page's source, as stored, with its `revision`; `render-note` returns the page as the user sees it, with `${…}` expressions, `query[[…]]` results (as HTML tables), templates and transclusions evaluated; `screenshot-note` returns a PNG of the page as SilverBullet's editor shows it. Both render tools go through SilverBullet's Runtime API as the calling user, need the `x` right in the access list, render pages (`.md`) only, return no `revision` (edits are always based on `read-note`), are refused in a space where the scan has findings that block rendering, and return nothing when the render loaded a page or file the user has no `r` on (a transclusion, an image), which the server reads off the runtime's browser after the fact. An expression the write filter refuses, in text only its own page shows, does not block the space: `render-note` leaves it out, with a fixed text in its place and a warning, and leaves out a transclusion of its page too; a screenshot of such a page is refused. While a render leaves anything out, SilverBullet's client may read no page but those checked before the render ([docs/security.md](docs/security.md), sections 7 and 12). How they work, the queue per `(user, space)`, the wait for the runtime's index after a write and the `system.reboot()` fallback: [docs/architecture.md](docs/architecture.md), section 5, and [docs/security.md](docs/security.md), section 12.
 
 **Costs.** The first render of a user in a space starts a headless Chrome for that `(user, space)` pair inside the SilverBullet container: about **200 MiB**, plus the space's index; the first call takes 2 s on a tiny space and about 9 s on a space of 1,000 pages (the runtime indexes the space before it answers), later calls tens of milliseconds ([docs/architecture.md](docs/architecture.md), *Findings from the spike*). SilverBullet keeps the runtime until it restarts or an administrator stops it (*Admin → Runtimes*); the server cannot start, stop or count runtimes, and lists the pairs it has used on its report page. Grant `x` only where the SilverBullet container's memory allows one runtime per pair that may render. The Runtime API needs Write access and the per-user *Runtime API* grant in SilverBullet; a read-only member cannot render.
+
+## Releases and image labels
+
+A version tag `vX.Y.Z` builds the image `ghcr.io/finestream/silverbullet-mcp-server` and publishes it under:
+
+| Label | Moves |
+|---|---|
+| `X.Y.Z`, `X.Y` | with the release (`X.Y` not for a pre-release) |
+| `edge` | automatically with every release: the newest release |
+| `latest` | only by hand, with the workflow [`promote-latest.yml`](.github/workflows/promote-latest.yml) |
+
+A release never moves `latest`. To point `latest` at a released version (newer or older), run the workflow once with that version; it copies the image of that version to `latest` (same digest) and changes nothing else, and refuses a version that was never published:
+
+```sh
+gh workflow run promote-latest.yml -R finestream/silverbullet-mcp-server -f version=X.Y.Z
+```
+
+Pin a version in production, or follow `latest` for releases that were promoted; `edge` is for trying a release before it is promoted. The test job `release-labels` (`test/release-labels.sh`) checks both against a local registry.
 
 ## Tests
 
