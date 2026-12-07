@@ -36,7 +36,7 @@ The server in `src/` serves the thirteen tools below as the authenticated user, 
 | [`docs/architecture.md`](docs/architecture.md) | Architecture decision for v2, with the measurements of the Runtime API spike |
 | [`docs/oauth.md`](docs/oauth.md) | OAuth: what the server verifies, what the identity provider must do (with Keycloak), client registration, reachability, connecting a client |
 | [`docs/cloudflare-access.md`](docs/cloudflare-access.md) | Cloudflare Access in front of the server: what the server verifies, what the Access application must do, the route, connecting a client |
-| [`docs/security.md`](docs/security.md) | Security model: threat model, access list, write filter, allowlist, scan, index-time transform, defaults |
+| [`docs/security.md`](docs/security.md) | Security model: threat model, access list, write filter, allowlist, scan, index-time transform, defaults, residual risk |
 | [`docs/space-guidelines.md`](docs/space-guidelines.md) | Conventions a space follows when this server guards it |
 | [`docs/proposals.md`](docs/proposals.md) | Design of change proposals: tools with which an agent proposes a change to a page it may not write, and the library with which a person reviews and applies it |
 | [`docs/facts/`](docs/facts) | Measured behaviour of SilverBullet 2.12.1 and 3.0.0 that the security model rests on |
