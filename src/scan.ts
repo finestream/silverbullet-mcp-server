@@ -912,7 +912,8 @@ function sameVerdict(s: SpaceState, page: string, record: PageRecord): boolean {
 
 /** The key of what the names a page looks up (`PageRecord.lookups`) stand for in a listing. */
 function lookupKey(lookups: readonly string[], index: FileIndex): string {
-  return contentHash(JSON.stringify(lookups.map((p) => index.others(p))));
+  // Sorted: the listing's order is no change.
+  return JSON.stringify(lookups.map((p) => [...index.others(p)].sort()));
 }
 
 /** Whether the names the page looks up stand for the files they stood for when it was checked. */

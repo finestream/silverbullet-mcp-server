@@ -353,7 +353,7 @@ test("a ![[name]] that a file added later may stand for: the unchanged page is c
 });
 
 test("full scan: a page whose check timed out is checked again by the next scan", async () => {
-  const t = space({ "Slow.md": "![a](".repeat(20_000), "Fine.md": "Fine.\n" }, { checkTimeout: 50 });
+  const t = space({ "Slow.md": "![a](".repeat(60_000), "Fine.md": "Fine.\n" }, { checkTimeout: 1000 });
   await t.scanner.run();
   assert.deepEqual(t.s.findings.map((f) => [f.page, f.rule]), [["Slow", "timeout"]]);
   await t.scanner.run();
@@ -400,4 +400,16 @@ test("Changes: a full scan that fails, or is still running, is tried again at th
   await changes.tick(last + 1_800_000);
   await settle();
   assert.equal(runs, 2, "tried again an interval after the last try");
+});
+
+test("check on change: the order of the listing is no change of what a ![[name]] may stand for", async () => {
+  const t = space({ "Notes/Page.md": "![[foo]]\n", "A/foo.md": "a\n", "B/foo.md": "b\n" });
+  await t.scanner.run();
+  // The same files, listed in another order.
+  const a = t.files.get("A/foo.md")!;
+  t.files.delete("A/foo.md");
+  t.files.set("A/foo.md", a);
+  t.reads.length = 0;
+  await t.check();
+  assert.ok(!t.reads.includes("Notes/Page.md"));
 });

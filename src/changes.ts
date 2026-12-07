@@ -98,11 +98,11 @@ export class Changes {
       // Due an interval after the last scan or the last try, whichever is newer: a scan that fails, or
       // one that is still running, is tried again at the same interval, not on every tick.
       const last = Math.max(s.lastScan?.getTime() ?? -Infinity, this.tried.get(s.space) ?? -Infinity);
-      // A change in the libraries waits for a full scan: asked again until one ends.
-      if (s.libraryPending !== null || (interval > 0 ? now - last >= interval : last === -Infinity)) {
-        due.push(s.space);
-        this.tried.set(s.space, now);
-      }
+      const scheduled = interval > 0 ? now - last >= interval : last === -Infinity;
+      // A change in the libraries waits for a full scan: asked again until one ends. Only a scheduled try
+      // moves the next one, so that ticks of a pending change do not put off the regular scan.
+      if (scheduled) this.tried.set(s.space, now);
+      if (scheduled || s.libraryPending !== null) due.push(s.space);
     }
     if (due.length) this.fullScan(due);
     if (this.config.checkInterval === 0) return;
