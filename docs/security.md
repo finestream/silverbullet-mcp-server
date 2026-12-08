@@ -509,12 +509,12 @@ The write filter judges every `${…}` (section 5), and refuses the exotic const
 An agent writes what looks like data (frontmatter, a data block, indexed text) and another page shows it, through a query, Linked Mentions or a template over rows. The write filter judges data and indexed text strictly (section 5); the index escape stores `$` as `&#36;` in what the index holds (section 10), so a page that shows the value shows text. Severity: as 14.1. Likelihood: low.
 
 * **What the escape does not reach:** tagged data blocks and names. A `$` in either is refused in agent writes; on pages people wrote, an expression in a tagged data block is a finding that blocks rendering (section 7). Further: an index built before the escape was installed, or a library transform defined after it (section 10, *Not covered*). The write filter keeps judging data and indexed text as if there were no escape (section 13, last row).
-* **Names people wrote.** A page name or link target that holds `${` is listed on the report page but does not block rendering (section 7, *Names*); a page that lists names runs it, in a person's browser and in an agent's render. Open: no decision recorded.
+* **Names people wrote.** A page name or link target that holds `${` is listed on the report page but does not block rendering (section 7, *Names*); a page that lists names runs it, in a person's browser and in an agent's render. *Accepted 2026-12-08:* agents cannot write such a name (section 5), so it comes only from a person, and persons are trusted (14.5); the report page lists it for the operator.
 * **Computed values.** A query that compares or measures a field holding `$` sees `&#36;`: a limit of function, not a risk.
 
 ### 14.3 The same data turns into code in an agent's render
 
-As 14.2, in the headless browser, as the agent's user, with whole-space rights; no person's browser is involved. The same layers apply, and on top of them the render protections of section 12 (the follow, the guard, the escape check of the runtime, the comparison of revisions after the render). *Covered by 14.2*: no separate decision; the open item on names applies here too.
+As 14.2, in the headless browser, as the agent's user, with whole-space rights; no person's browser is involved. The same layers apply, and on top of them the render protections of section 12 (the follow, the guard, the escape check of the runtime, the comparison of revisions after the render). *Covered by 14.2*: no separate decision; the accepted item on names applies here too.
 
 ### 14.4 An agent's render shows a page that was never checked
 
