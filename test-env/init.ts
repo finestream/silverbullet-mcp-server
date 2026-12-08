@@ -163,10 +163,11 @@ export async function bootstrap() {
     log(`token for ${user}`);
   }
 
-  // The seed: create-only, so what a tester changed survives another `up`; except index, because
-  // SilverBullet creates a stock index page first, whose calls the server's scan would report.
+  // The seed: create-only, so what a tester changed survives another `up`. SilverBullet creates a stock index
+  // page first, whose calls the server's scan would report: index is replaced while it is not the seed's.
   for (const { path, file } of walk(SEED)) {
-    const r = await sb.write(tokens.admin, SPACE, path, readFileSync(file), path === "index.md" ? {} : { "If-None-Match": "*" });
+    const stock = path === "index.md" && !/^---\nsynthetic: true\n/.test((await sb.read(tokens.admin, SPACE, path)).text);
+    const r = await sb.write(tokens.admin, SPACE, path, readFileSync(file), stock ? {} : { "If-None-Match": "*" });
     if (r.status === 412) continue;
     expect(`seeded ${path}`, r, [200, 201, 204]);
   }
@@ -216,7 +217,7 @@ export async function bootstrap() {
   log("done");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const command = process.argv[2];
   const run = command === "secrets" ? async () => secrets()
     : command === "bootstrap" ? bootstrap
