@@ -671,6 +671,9 @@ export class Scanner {
     }
     s.libraryRoots = [...roots].sort();
     s.libraryRootsUnknown = "";
+    // Languages the operator declares harmless are no code widget to the filter: a fence in one passes.
+    const harmless = this.d.config.harmlessWidgets ?? [];
+    if (syntax && harmless.length) syntax.codeWidgets = syntax.codeWidgets.filter((l) => !harmless.includes(l));
     s.librarySyntax = syntax;
     if (!syntax) this.d.log.warn("scan.library.syntax", { space, reason: syntaxUnknown });
     s.codeFingerprint = codeFingerprint(files, hashes);

@@ -7,6 +7,7 @@ import { majorOf, SbError, type SilverBullet } from "./sb.ts";
 import { shippedAllowlist } from "./filter/allowlist.ts";
 import { checkPage } from "./filter/filter.ts";
 import { analyseShown } from "./filter/shown.ts";
+import { findExotic } from "./filter/exotic.ts";
 import { compileAccessList, parseAccessList } from "./access.ts";
 import type { Config } from "./config.ts";
 import type { Log } from "./log.ts";
@@ -18,7 +19,7 @@ const ESCAPE: Record<string, string> = { [`${ESCAPE_PAGE}.md`]: `# Index escape\
 type Answer = string | null | Error;
 
 /** One scan of a space `s` that holds `files`, on an instance that names `release` (an error: it does not answer); returns the state and the report. */
-async function scan(release: Answer, files: Record<string, string>, opts: { state?: State; accessList?: string; checkTimeout?: number; declaredPlugs?: Map<string, string[]>; onRead?: (path: string, state: State) => void } = {}) {
+async function scan(release: Answer, files: Record<string, string>, opts: { state?: State; accessList?: string; checkTimeout?: number; declaredPlugs?: Map<string, string[]>; harmlessWidgets?: string[]; onRead?: (path: string, state: State) => void } = {}) {
   let report = "";
   const state = opts.state ?? new State("MCP Server", "scan");
   const sb = {
@@ -38,7 +39,7 @@ async function scan(release: Answer, files: Record<string, string>, opts: { stat
   } as unknown as SilverBullet;
   state.allowlist = state.credentials = state.accessList = { ok: true, problems: [] };
   const log = { info() {}, warn() {}, error() {} } as unknown as Log;
-  const config = { spaces: ["s"], reportPage: "MCP Server", scanUser: "scan", scanMode: "report", scanInterval: 900_000, checkTimeout: opts.checkTimeout ?? 2000, declaredPlugs: opts.declaredPlugs ?? new Map() } as unknown as Config;
+  const config = { spaces: ["s"], reportPage: "MCP Server", scanUser: "scan", scanMode: "report", scanInterval: 900_000, checkTimeout: opts.checkTimeout ?? 2000, declaredPlugs: opts.declaredPlugs ?? new Map(), harmlessWidgets: opts.harmlessWidgets ?? [] } as unknown as Config;
   const acl = opts.accessList === undefined ? null : compileAccessList(parseAccessList(opts.accessList).entries);
   const subjects = [{ user: "alice", groups: [] }];
   const scanner = new Scanner({ sb, state, config, log, scanToken: () => "t", seedSpaces: () => ["s"], allowlist: shippedAllowlist, allowedFiles: () => [{ space: "*", path: "Files/" }], accessList: () => acl, subjects: () => subjects, version: "0" });
@@ -409,6 +410,21 @@ test("scan: the code widgets and custom syntax of the libraries are read with th
   assert.deepEqual(declared.state.variableContext("s").customSyntax, []);
   const other = await scan("3.0.0", { "Library/x.plug.js": "export {}", "Library/y.plug.js": "export {}", "P.md": "Text\n" }, { declaredPlugs: new Map([["Library/x.plug.js", []]]) });
   assert.equal(other.state.variableContext("s").codeWidgets, null);
+});
+
+test("scan: a fence language the operator declares harmless is no code widget to the filter; the others stay", async () => {
+  const lib = '```space-lua\ncodeWidget.define { language = "mermaid", render = function(b) return b end }\ncodeWidget.define { language = "chart", render = function(b) return b end }\n```\n';
+  const files = { "Library/Kit.md": lib, "P.md": "Text\n" };
+  const none = await scan("3.0.0", files);
+  assert.deepEqual(none.state.variableContext("s").codeWidgets, ["mermaid", "chart"]);
+  const declared = await scan("3.0.0", files, { harmlessWidgets: ["mermaid"] });
+  const ctx = declared.state.variableContext("s");
+  assert.deepEqual(ctx.codeWidgets, ["chart"]);
+  const found = (page: string, c: object) => findExotic(page, c).found.map((f) => f.id);
+  const diagram = "```mermaid\ngraph TD\nA-->B\n```\n";
+  assert.deepEqual(found(diagram, ctx), []);
+  assert.ok(found("```chart\nx\n```\n", ctx).includes("code-widget"));
+  assert.ok(found(diagram, none.state.variableContext("s")).includes("code-widget"));
 });
 
 test("scan: the code of a page another page transcludes by position or line is judged; elsewhere code is code", async () => {
