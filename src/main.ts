@@ -98,6 +98,7 @@ function relaxedSettings(config: Config, allow: Allowlist | null, acl: AccessLis
   if (config.checkInterval === 0) out.push("no scheduled check on change (MCP_CHECK_INTERVAL=0): pages changed outside the server are checked before a render and by the full scan only");
   else if (config.checkInterval > MAX_SHIPPED_CHECK_INTERVAL) out.push(`check on change every ${Math.round(config.checkInterval / 1000)} s (MCP_CHECK_INTERVAL), above ${MAX_SHIPPED_CHECK_INTERVAL / 1000} s`);
   if (config.declaredPlugs.size) out.push(`plugs declared by the operator (MCP_DECLARED_PLUGS), whose code widgets and syntax the filter takes as declared: ${[...config.declaredPlugs].map(([p, l]) => (l.length ? `${p} (code widgets: ${l.join(" ")})` : p)).join(", ")}`);
+  if (config.harmlessWidgets.length) out.push(`fence languages declared harmless by the operator (MCP_HARMLESS_WIDGETS), whose code widgets the write filter lets pass: ${config.harmlessWidgets.join(" ")}`);
   if (config.scanMode === "quarantine") out.push("scan in quarantine mode: the scan edits pages that hold code");
   if (config.checkTimeout > DEFAULT_CHECK_TIMEOUT) out.push(`check time limit of ${config.checkTimeout / 1000} s (MCP_CHECK_TIMEOUT), above the shipped ${DEFAULT_CHECK_TIMEOUT / 1000} s: every write, scan and render waits longer for a slow page`);
   if (acl) {

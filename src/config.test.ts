@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadConfig, parseDeclaredPlugs, parseProposalFolders, parseReportPage, parseCount, parseDuration, DEFAULT_SCAN_USER } from "./config.ts";
+import { loadConfig, parseDeclaredPlugs, parseHarmlessWidgets, parseProposalFolders, parseReportPage, parseCount, parseDuration, DEFAULT_SCAN_USER } from "./config.ts";
 
 test("the scan's technical user is `scan` unless MCP_SCAN_USER names another", () => {
   assert.equal(loadConfig({}).scanUser, "scan");
@@ -102,4 +102,11 @@ test("declared plugs: paths of .plug.js files, each with the fence languages its
   ]);
   for (const bad of ["Library/a/search.js", "Library/../x.plug.js", "Library/a.plug.js=a|b", "Library//a.plug.js"]) assert.throws(() => parseDeclaredPlugs(bad), /MCP_DECLARED_PLUGS/, bad);
   assert.equal(loadConfig({}).declaredPlugs.size, 0);
+});
+
+test("harmless widgets: fence languages the operator declares; none by default; a bad one stops the start", () => {
+  assert.deepEqual(loadConfig({}).harmlessWidgets, []);
+  assert.deepEqual(parseHarmlessWidgets(" mermaid, plantuml  mermaid"), ["mermaid", "plantuml"]);
+  assert.deepEqual(loadConfig({ MCP_HARMLESS_WIDGETS: "mermaid" }).harmlessWidgets, ["mermaid"]);
+  assert.throws(() => parseHarmlessWidgets("mermaid|x"), /MCP_HARMLESS_WIDGETS/);
 });

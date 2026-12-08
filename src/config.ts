@@ -61,6 +61,11 @@ export type Config = {
    * A plug not declared leaves the libraries' syntax unknown (src/filter/syntax.ts).
    */
   declaredPlugs: ReadonlyMap<string, string[]>;
+  /**
+   * Fence languages whose code widgets the operator declares harmless (`MCP_HARMLESS_WIDGETS`): a fence in
+   * one of them passes the write filter. Empty by default; every other code-widget language stays refused.
+   */
+  harmlessWidgets: string[];
   /** Milliseconds a render waits for the runtime's index to hold a write made through the server, before the reboot fallback (docs/security.md, section 12). */
   indexWait: number;
   /** The OAuth resource server settings (docs/oauth.md); null means static bearers only. */
@@ -115,6 +120,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     indexWait: parseDuration("MCP_INDEX_WAIT", set(env.MCP_INDEX_WAIT) ?? "5s"),
     checkTimeout: parseLimit("MCP_CHECK_TIMEOUT", set(env.MCP_CHECK_TIMEOUT) ?? "2s", MAX_CHECK_TIMEOUT),
     declaredPlugs: parseDeclaredPlugs(env.MCP_DECLARED_PLUGS),
+    harmlessWidgets: parseHarmlessWidgets(env.MCP_HARMLESS_WIDGETS),
     oauth: loadOAuthConfig(env),
     cfAccess: loadCfAccessConfig(env),
   };
@@ -189,6 +195,14 @@ export function parseDeclaredPlugs(text: string | undefined): Map<string, string
     out.set(path, languages);
   }
   return out;
+}
+
+/** `MCP_HARMLESS_WIDGETS`: fence languages separated by commas or spaces; throws on one that is no fence language. Empty: none. */
+export function parseHarmlessWidgets(text: string | undefined): string[] {
+  const out = (text ?? "").split(/[\s,]+/).filter(Boolean);
+  const bad = out.find((l) => !/^[A-Za-z0-9_+.#-]+$/.test(l));
+  if (bad !== undefined) throw new Error(`MCP_HARMLESS_WIDGETS: "${bad}" is not a fence language`);
+  return [...new Set(out)];
 }
 
 export function parseFileTypes(text: string): string[] {
