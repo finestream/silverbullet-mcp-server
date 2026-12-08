@@ -14,6 +14,8 @@ const compose = (args: string[], env: Record<string, string> = {}) =>
 /** The caller's environment without the settings of the compose file, so an exported TEST_HOST cannot change the result. */
 const isolated = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !["MCP_VERSION", "TEST_HOST", "PROXY_NETWORK", "SB_IMAGE", "LIBRARIES_REF", "MCP_EXPECT_RENDER"].includes(k)));
 const hasCompose = (() => { try { return compose(["version"]).status === 0; } catch { return false; } })();
+/** `down` asks the daemon for the project's containers; `config` needs none. */
+const hasDaemon = hasCompose && spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { encoding: "utf8", env: isolated(), timeout: 10_000 }).status === 0;
 
 test("compose file: valid with sample values; stop and wipe work without the release", { skip: hasCompose ? false : "docker compose is not available" }, () => {
   const ok = compose(["--profile", "acceptance", "config", "--format", "json"], { MCP_VERSION: "0.0.0-sample" });
@@ -32,9 +34,11 @@ test("compose file: valid with sample values; stop and wipe work without the rel
   assert.deepEqual(Object.keys(cfg.services["silverbullet-mcp"].networks), ["default"], "the MCP server stays on the project's network");
   assert.equal(cfg.networks.proxy.name, "back");
 
-  // `down -v` in a new shell, without MCP_VERSION, must still find the project; `up` without it names the variable.
-  const down = compose(["down", "-v", "--dry-run"]);
-  assert.equal(down.status, 0, down.stderr);
+  // `down -v` in a new shell, without MCP_VERSION, must still find the project (where a daemon answers); `up` without it names the variable.
+  if (hasDaemon) {
+    const down = compose(["down", "-v", "--dry-run"]);
+    assert.equal(down.status, 0, down.stderr);
+  }
   const unset = JSON.parse(compose(["config", "--format", "json"]).stdout) as { services: Record<string, any> };
   assert.match(unset.services["silverbullet-mcp"].image, /:set-MCP_VERSION-/);
 });

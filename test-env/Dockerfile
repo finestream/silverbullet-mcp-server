@@ -23,5 +23,9 @@ COPY library ./library
 COPY config/allowlist ./config/allowlist
 COPY test/lib ./test/lib
 COPY test-env ./test-env
+# test-env/Dockerfile.dockerignore is read by BuildKit only; the classic builder applies the root .dockerignore,
+# which leaves out test/ and *.md. Stop here rather than build an image without the seed and the library pages.
+RUN test -f library/IndexEscape.md && test -f test-env/seed/personal/index.md && test -f test/lib/sb.ts \
+ || { echo "test-env needs BuildKit (DOCKER_BUILDKIT=1, the default since Docker 23)"; exit 1; }
 
 ENV LIBRARIES_DIR=/opt/libraries/releases

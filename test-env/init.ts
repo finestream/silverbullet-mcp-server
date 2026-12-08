@@ -132,16 +132,19 @@ export async function bootstrap() {
     expect(`user ${user}`, await sb.admin.api(admin, "POST", "/admin/users", { username: user, password }));
   }
 
-  const spaces = (await sb.admin.api(admin, "GET", "/admin/spaces")).json as Record<string, { name: string; revisions?: string }> | null;
-  let id = Object.entries(spaces ?? {}).find(([, s]) => s.name === SPACE)?.[0];
-  if (id) log(`space ${SPACE} exists`);
+  type Spaces = Record<string, { name: string; revisions?: string }> | null;
+  const findSpace = async () => Object.entries(((await sb.admin.api(admin, "GET", "/admin/spaces")).json as Spaces) ?? {}).find(([, s]) => s.name === SPACE);
+  let space = await findSpace();
+  if (space) log(`space ${SPACE} exists`);
   else {
     expect(`space ${SPACE}`, await sb.admin.api(admin, "POST", "/admin/spaces", { name: SPACE, folder: `spaces/${SPACE}`, binding: { prefix: `/${SPACE}` }, members: MEMBERS }));
-    const again = (await sb.admin.api(admin, "GET", "/admin/spaces")).json as Record<string, { name: string }>;
-    id = Object.entries(again).find(([, s]) => s.name === SPACE)?.[0];
+    space = await findSpace();
   }
-  // Personal keeps a revision history, which the server's check on change compares with.
-  if (id) expect(`revision history of ${SPACE}`, await sb.admin.api(admin, "PATCH", `/admin/spaces/${id}`, { revisions: "managed" }));
+  // Personal keeps a revision history, which the server's check on change compares with. Changed only when it
+  // differs: `compose run acceptance` starts this init again, and a change of the space must not land under the test.
+  if (!space) throw new Error(`space ${SPACE} not found after creating it`);
+  if (space[1].revisions === "managed") log(`revision history of ${SPACE} on`);
+  else expect(`revision history of ${SPACE}`, await sb.admin.api(admin, "PATCH", `/admin/spaces/${space[0]}`, { revisions: "managed" }));
 
   // One token per user, kept in /state while SilverBullet accepts it: `compose run` starts this init again,
   // and a new token would cut off the server in the middle of a test.
@@ -164,18 +167,23 @@ export async function bootstrap() {
   }
 
   // The seed: create-only, so what a tester changed survives another `up`. SilverBullet creates a stock index
-  // page first, whose calls the server's scan would report: index is replaced while it is not the seed's.
+  // page first, whose calls the server's scan would report: index is replaced once, on the first seed (marked in
+  // /state), and create-only after that like every other page.
+  const seeded = join(STATE, "index-seeded");
   for (const { path, file } of walk(SEED)) {
-    const stock = path === "index.md" && !/^---\nsynthetic: true\n/.test((await sb.read(tokens.admin, SPACE, path)).text);
-    const r = await sb.write(tokens.admin, SPACE, path, readFileSync(file), stock ? {} : { "If-None-Match": "*" });
+    const replace = path === "index.md" && !existsSync(seeded);
+    const r = await sb.write(tokens.admin, SPACE, path, readFileSync(file), replace ? {} : { "If-None-Match": "*" });
     if (r.status === 412) continue;
     expect(`seeded ${path}`, r, [200, 201, 204]);
+    if (replace) writeFileSync(seeded, new Date().toISOString() + "\n");
   }
   // Configuration, index escape and libraries: what this working copy says, but written only when they differ.
   // `compose run acceptance` starts this init again; an unchanged rewrite would start a full scan under the test.
+  // Compared as bytes, so a binary file a library ships counts as unchanged too.
   const ensure = async (path: string, body: string | Buffer) => {
-    const current = await sb.read(tokens.admin, SPACE, path);
-    if (current.status === 200 && current.text === body.toString()) { log(`${path} unchanged`); return; }
+    const r = await sb.fs(tokens.admin, SPACE, path);
+    const current = Buffer.from(await r.arrayBuffer());
+    if (r.status === 200 && current.equals(Buffer.from(body))) { log(`${path} unchanged`); return; }
     expect(path.replace(/\.md$/, ""), await sb.write(tokens.admin, SPACE, path, body), [200, 201, 204]);
   };
   if ((await sb.read(tokens.admin, SPACE, "CONFIG.md")).status === 200) await sb.remove(tokens.admin, SPACE, "CONFIG.md");

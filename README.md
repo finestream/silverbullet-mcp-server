@@ -112,11 +112,11 @@ MCP_URL=https://mcp.example.org/mcp MCP_BEARER=… MCP_RAW_PAGE="A page with que
 
 [`test-env/`](test-env) is a release's test environment: SilverBullet at the release the production space runs (`SB_IMAGE`, default `ghcr.io/silverbulletmd/silverbullet:3.0.1`), the server at the release under test (`MCP_VERSION`, required), and one space `personal` seeded with synthetic pages only (`test-env/seed/`), laid out like a real one, with the libraries of [finestream/silverbullet-libraries](https://github.com/finestream/silverbullet-libraries) at one commit (`LIBRARIES_REF`), the Proposals library and the index escape of this working copy. Its accounts are test accounts: the agents `Cloude` and `claude-code`, the scan user `silverbullet-mcp`, and `test-person` to sign in to SilverBullet. Their passwords, tokens and the acceptance test's bearer are generated inside the environment (volume `state`) and wiped with it; none is in the repository.
 
-It uses no bind mount, so it runs against a Docker daemon on another machine (`DOCKER_HOST=ssh://…`): the seed and the scripts go in through the image `tools`, built from the working copy. Run it from a working copy at the release's tag, so the acceptance test is the release's:
+It uses no bind mount, so it runs against a Docker daemon on another machine (`DOCKER_HOST=ssh://…`); it needs BuildKit (the default since Docker 23): the seed and the scripts go in through the image `tools`, built from the working copy. Run it from a working copy at the release's tag, so the acceptance test is the release's:
 
 ```sh
 export MCP_VERSION=0.10.0 TEST_HOST=notes.example.org                  # the release under test, SilverBullet's name behind the proxy
-docker compose -f test-env/compose.yaml up -d --build --wait            # start (again: keeps the data, the tokens and what a tester changed)
+docker compose -f test-env/compose.yaml up -d --build --wait            # start (again: keeps the data, the tokens and what a tester changed, index included)
 docker compose -f test-env/compose.yaml --profile acceptance run --rm acceptance   # the acceptance test, every line PASS
 docker compose -f test-env/compose.yaml run --rm --no-deps init node test-env/init.ts password   # test-person's SilverBullet password
 docker compose -f test-env/compose.yaml down -v                         # stop and wipe, once the release is taken in or dropped (needs no MCP_VERSION)
