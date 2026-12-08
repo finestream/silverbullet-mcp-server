@@ -1,0 +1,11 @@
+# Context of test-env/Dockerfile (the root .dockerignore leaves out test/ and *.md, which this image needs).
+node_modules
+.git
+.github
+docs
+test/.state
+test/report
+test/seed
+test/checks
+test/server
+test/library

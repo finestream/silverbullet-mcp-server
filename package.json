@@ -13,7 +13,7 @@
     "scan": "node src/main.ts --scan",
     "lint": "eslint . && tsc -p tsconfig.json",
     "test": "npm run test:unit && npm run test:integration",
-    "test:unit": "node --test 'src/**/*.test.ts'",
+    "test:unit": "node --test 'src/**/*.test.ts' 'test-env/*.test.ts'",
     "test:integration": "node test/instance.ts up && node --test --test-concurrency=1 'test/server/*.test.ts'",
     "test:library": "node test/instance.ts up && node --test --test-concurrency=1 'test/library/*.test.ts'",
     "test:instance": "node test/instance.ts",

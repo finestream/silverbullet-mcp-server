@@ -1,0 +1,142 @@
+# Test environment of a release (README, "Test environment"): SilverBullet at the
+# release Personal runs, the MCP server at the release under test, a seeded
+# synthetic space and test accounts only. Meant for the lab, started from a
+# working copy at the release's tag with DOCKER_HOST pointing at the lab:
+#
+#   MCP_VERSION=0.10.0 docker compose -f test-env/compose.yaml up -d --build --wait
+#   MCP_VERSION=0.10.0 docker compose -f test-env/compose.yaml --profile acceptance run --rm acceptance
+#   docker compose -f test-env/compose.yaml down -v
+#
+# No bind mounts: the daemon may be on another machine, so the seed, the
+# libraries and the scripts go in through the image `tools` (built from this
+# working copy), and every secret is generated inside the environment, in the
+# volume `state`. SilverBullet is routed at https://${TEST_HOST} through the
+# lab's Traefik behind its sign-in; the MCP server gets no route: the
+# acceptance test reaches it on the project's own network.
+
+name: silverbullet-mcp-test
+
+x-tools: &tools
+  image: silverbullet-mcp-test-tools:local
+  build:
+    context: ..
+    dockerfile: test-env/Dockerfile
+    args:
+      LIBRARIES_REF: ${LIBRARIES_REF:-69c03c1c6c37eae1018c79da146c9c1a258e01ad}
+  networks:
+    - default
+
+services:
+  # Passwords of the SilverBullet accounts and the acceptance test's bearer, generated once into the volume `state`.
+  secrets:
+    <<: *tools
+    command: ["node", "test-env/init.ts", "secrets"]
+    volumes:
+      - state:/state
+
+  setup:
+    image: ${SB_IMAGE:-ghcr.io/silverbulletmd/silverbullet:3.0.1}
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - test -f /data/users.json || /silverbullet setup /data --admin "admin:$$(cat /state/admin.password)"
+    volumes:
+      - sbdata:/data
+      - state:/state:ro
+
+  silverbullet:
+    image: ${SB_IMAGE:-ghcr.io/silverbulletmd/silverbullet:3.0.1}
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      PUID: "0"
+      RUST_LOG: info
+    volumes:
+      - sbdata:/data
+    networks:
+      - default
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.constraint-group: private
+      traefik.docker.network: ${PROXY_NETWORK:-back}
+      traefik.http.routers.silverbullet-mcp-test.rule: Host(`${TEST_HOST:-notes.kbn.ch}`)
+      traefik.http.routers.silverbullet-mcp-test.middlewares: forward-auth@docker
+      traefik.http.services.silverbullet-mcp-test.loadbalancer.server.port: "3000"
+    healthcheck:
+      # The admin API answers 401 once the multi-space stack is mounted.
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/.dashboard/api/admin/spaces)\" = 401"]
+      interval: 2s
+      retries: 60
+
+  # Users, the space `personal`, tokens, the seed, the libraries and the MCP server's configuration. Idempotent.
+  init:
+    <<: *tools
+    command: ["node", "test-env/init.ts", "bootstrap"]
+    depends_on:
+      silverbullet:
+        condition: service_healthy
+    environment:
+      SB_URL: http://silverbullet:3000
+    volumes:
+      - state:/state
+      - mcp-config:/config
+
+  silverbullet-mcp:
+    image: ghcr.io/finestream/silverbullet-mcp-server:${MCP_VERSION:?set MCP_VERSION to the release under test, for example 0.10.0}
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    read_only: true
+    user: "1000:1000"
+    mem_limit: 512m
+    environment:
+      SB_URL: http://silverbullet:3000
+      PORT: "4000"
+      MCP_CONFIG_DIR: /config
+      MCP_CREDENTIALS_FILE: /config/credentials
+      MCP_SPACES: personal
+      MCP_SCAN_USER: silverbullet-mcp
+      MCP_REPORT_PAGE: Space/MCP Server
+      MCP_PROPOSALS_DIR: Agent/Proposals/
+    volumes:
+      - mcp-config:/config:ro
+    networks:
+      - default
+
+  acceptance:
+    <<: *tools
+    profiles: ["acceptance"]
+    depends_on:
+      silverbullet-mcp:
+        condition: service_healthy
+    environment:
+      MCP_URL: http://silverbullet-mcp:4000/mcp
+      MCP_RAW_PAGE: index
+      MCP_SCREENSHOT_PAGE: index
+      MCP_WRITE_AREA: Agent/ZZ internal/Claude code/
+      MCP_DENIED_PAGE: Library/Config
+      MCP_DENIED_TEXT: LAB-DENIED-4711
+      MCP_REPORT_PAGE: Space/MCP Server
+      MCP_EXPECT_RENDER: ${MCP_EXPECT_RENDER:-yes}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - MCP_BEARER="$$(cat /state/bearer-claude-code)" exec node scripts/acceptance.ts
+    volumes:
+      - state:/state:ro
+
+networks:
+  default: {}
+  proxy:
+    name: ${PROXY_NETWORK:-back}
+    external: true
+
+volumes:
+  sbdata: {}
+  state: {}
+  mcp-config: {}
