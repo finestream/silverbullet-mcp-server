@@ -10,10 +10,12 @@ import { ACCESS_LIST, MEMBERS, SEED, configPage, DENIED_TEXT, walk } from "./ini
 
 const COMPOSE = fileURLToPath(new URL("./compose.yaml", import.meta.url));
 const compose = (args: string[], env: Record<string, string> = {}) =>
-  spawnSync("docker", ["compose", "-f", COMPOSE, ...args], { encoding: "utf8", env: { ...process.env, ...env } });
+  spawnSync("docker", ["compose", "-f", COMPOSE, ...args], { encoding: "utf8", env: { ...isolated(), ...env } });
+/** The caller's environment without the settings of the compose file, so an exported TEST_HOST cannot change the result. */
+const isolated = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !["MCP_VERSION", "TEST_HOST", "PROXY_NETWORK", "SB_IMAGE", "LIBRARIES_REF", "MCP_EXPECT_RENDER"].includes(k)));
 const hasCompose = (() => { try { return compose(["version"]).status === 0; } catch { return false; } })();
 
-test("compose file: valid with sample values, the release under test required", { skip: hasCompose ? false : "docker compose is not available" }, () => {
+test("compose file: valid with sample values; stop and wipe work without the release", { skip: hasCompose ? false : "docker compose is not available" }, () => {
   const ok = compose(["--profile", "acceptance", "config", "--format", "json"], { MCP_VERSION: "0.0.0-sample" });
   assert.equal(ok.status, 0, ok.stderr);
   const cfg = JSON.parse(ok.stdout) as { name: string; services: Record<string, any>; networks: Record<string, any> };
@@ -24,14 +26,17 @@ test("compose file: valid with sample values, the release under test required", 
     assert.equal(svc.ports, undefined, `${name}: no published ports`);
   }
   const labels = cfg.services.silverbullet.labels as Record<string, string>;
-  assert.equal(labels["traefik.http.routers.silverbullet-mcp-test.rule"], "Host(`notes.kbn.ch`)");
+  assert.equal(labels["traefik.http.routers.silverbullet-mcp-test.rule"], "Host(`notes.lab.example`)");
   assert.equal(labels["traefik.http.routers.silverbullet-mcp-test.middlewares"], "forward-auth@docker", "behind the lab's sign-in");
   assert.equal(cfg.services["silverbullet-mcp"].labels, undefined, "the MCP server gets no route");
   assert.deepEqual(Object.keys(cfg.services["silverbullet-mcp"].networks), ["default"], "the MCP server stays on the project's network");
   assert.equal(cfg.networks.proxy.name, "back");
 
-  const missing = compose(["config", "-q"], { MCP_VERSION: "" });
-  assert.notEqual(missing.status, 0, "MCP_VERSION is required");
+  // `down -v` in a new shell, without MCP_VERSION, must still find the project; `up` without it names the variable.
+  const down = compose(["down", "-v", "--dry-run"]);
+  assert.equal(down.status, 0, down.stderr);
+  const unset = JSON.parse(compose(["config", "--format", "json"]).stdout) as { services: Record<string, any> };
+  assert.match(unset.services["silverbullet-mcp"].image, /:set-MCP_VERSION-/);
 });
 
 test("seed: synthetic pages only", () => {

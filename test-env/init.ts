@@ -9,7 +9,7 @@
 // generated inside the environment and wiped with it (`docker compose down -v`).
 
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { client } from "../test/lib/sb.ts";
@@ -170,16 +170,20 @@ export async function bootstrap() {
     if (r.status === 412) continue;
     expect(`seeded ${path}`, r, [200, 201, 204]);
   }
-  // Configuration, index escape and libraries: always rewritten, so the environment is what this working copy says.
-  await sb.remove(tokens.admin, SPACE, "CONFIG.md");
-  expect("Library/Config", await sb.write(tokens.admin, SPACE, "Library/Config.md", configPage()), [200, 201, 204]);
-  expect(ESCAPE_PAGE, await sb.write(tokens.admin, SPACE, `${ESCAPE_PAGE}.md`, escapePage()), [200, 201, 204]);
-  expect(LIBRARY_PAGE, await sb.write(tokens.admin, SPACE, `${LIBRARY_PAGE}.md`, buildLibrary()), [200, 201, 204]);
+  // Configuration, index escape and libraries: what this working copy says, but written only when they differ.
+  // `compose run acceptance` starts this init again; an unchanged rewrite would start a full scan under the test.
+  const ensure = async (path: string, body: string | Buffer) => {
+    const current = await sb.read(tokens.admin, SPACE, path);
+    if (current.status === 200 && current.text === body.toString()) { log(`${path} unchanged`); return; }
+    expect(path.replace(/\.md$/, ""), await sb.write(tokens.admin, SPACE, path, body), [200, 201, 204]);
+  };
+  if ((await sb.read(tokens.admin, SPACE, "CONFIG.md")).status === 200) await sb.remove(tokens.admin, SPACE, "CONFIG.md");
+  await ensure("Library/Config.md", configPage());
+  await ensure(`${ESCAPE_PAGE}.md`, escapePage());
+  await ensure(`${LIBRARY_PAGE}.md`, buildLibrary());
   const libraries = process.env.LIBRARIES_DIR ?? "/opt/libraries/releases";
   for (const name of LIBRARIES) {
-    for (const { path, body } of libraryFiles(libraries, name)) {
-      expect(path.replace(/\.md$/, ""), await sb.write(tokens.admin, SPACE, path, body), [200, 201, 204]);
-    }
+    for (const { path, body } of libraryFiles(libraries, name)) await ensure(path, body);
   }
 
   // The MCP server's configuration (README, "Configuration"), readable by its user only.
@@ -198,13 +202,17 @@ export async function bootstrap() {
     allowlist,
     "allowed-files": "# Test environment: no files that are not pages.\n",
   };
+  // Written only when they differ (a change makes the server reload and scan), and by rename, so the server's
+  // poll never reads a half-written file.
   for (const [name, body] of Object.entries(files)) {
     const file = join(CONFIG, name);
-    writeFileSync(file, body);
-    chmodSync(file, 0o400);
-    if (process.getuid?.() === 0) chownSync(file, SERVER_UID, SERVER_UID);
+    if (existsSync(file) && readFileSync(file, "utf8") === body) { log(`${name} unchanged`); continue; }
+    const tmp = join(CONFIG, `.${name}.tmp`);
+    writeFileSync(tmp, body, { mode: 0o400 });
+    if (process.getuid?.() === 0) chownSync(tmp, SERVER_UID, SERVER_UID);
+    renameSync(tmp, file);
+    log(`${name} written`);
   }
-  log(`MCP server configuration written to ${CONFIG}`);
   log("done");
 }
 

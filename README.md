@@ -115,14 +115,14 @@ MCP_URL=https://mcp.example.org/mcp MCP_BEARER=… MCP_RAW_PAGE="A page with que
 It uses no bind mount, so it runs against a Docker daemon on another machine (`DOCKER_HOST=ssh://…`): the seed and the scripts go in through the image `tools`, built from the working copy. Run it from a working copy at the release's tag, so the acceptance test is the release's:
 
 ```sh
-export MCP_VERSION=0.10.0                                              # the release under test
+export MCP_VERSION=0.10.0 TEST_HOST=notes.example.org                  # the release under test, SilverBullet's name behind the proxy
 docker compose -f test-env/compose.yaml up -d --build --wait            # start (again: keeps the data, the tokens and what a tester changed)
 docker compose -f test-env/compose.yaml --profile acceptance run --rm acceptance   # the acceptance test, every line PASS
 docker compose -f test-env/compose.yaml run --rm --no-deps init node test-env/init.ts password   # test-person's SilverBullet password
-docker compose -f test-env/compose.yaml down -v                         # stop and wipe, once the release is taken in or dropped
+docker compose -f test-env/compose.yaml down -v                         # stop and wipe, once the release is taken in or dropped (needs no MCP_VERSION)
 ```
 
-SilverBullet is routed through a Traefik on the external network `PROXY_NETWORK` (default `back`) at `https://$TEST_HOST` (default `notes.kbn.ch`), behind the middleware `forward-auth@docker`. The server gets no route: the acceptance test reaches it on the project's own network as `http://silverbullet-mcp:4000/mcp`, as `claude-code`, with the access list built like a production one (write area `Agent/ZZ internal/Claude code/`, `Library/Config` denied). Without such a Traefik, create the network first (`docker network create back`). The project name is fixed (`silverbullet-mcp-test`), so any run can stop it. `npm run test:unit` checks the compose file and that the seed holds only synthetic pages.
+SilverBullet is routed through a Traefik on the external network `PROXY_NETWORK` (default `back`) at `https://$TEST_HOST` (default `notes.lab.example`; set it to the lab's name), behind the middleware `forward-auth@docker`. The server gets no route: the acceptance test reaches it on the project's own network as `http://silverbullet-mcp:4000/mcp`, as `claude-code`, with the access list built like a production one (write area `Agent/ZZ internal/Claude code/`, `Library/Config` denied). Without such a Traefik, create the network first (`docker network create back`). The project name is fixed (`silverbullet-mcp-test`), so any run can stop it. `npm run test:unit` checks the compose file and that the seed holds only synthetic pages.
 
 ## Configuration
 

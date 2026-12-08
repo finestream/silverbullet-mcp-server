@@ -64,7 +64,7 @@ services:
       traefik.enable: "true"
       traefik.constraint-group: private
       traefik.docker.network: ${PROXY_NETWORK:-back}
-      traefik.http.routers.silverbullet-mcp-test.rule: Host(`${TEST_HOST:-notes.kbn.ch}`)
+      traefik.http.routers.silverbullet-mcp-test.rule: Host(`${TEST_HOST:-notes.lab.example}`)
       traefik.http.routers.silverbullet-mcp-test.middlewares: forward-auth@docker
       traefik.http.services.silverbullet-mcp-test.loadbalancer.server.port: "3000"
     healthcheck:
@@ -87,7 +87,7 @@ services:
       - mcp-config:/config
 
   silverbullet-mcp:
-    image: ghcr.io/finestream/silverbullet-mcp-server:${MCP_VERSION:?set MCP_VERSION to the release under test, for example 0.10.0}
+    image: ghcr.io/finestream/silverbullet-mcp-server:${MCP_VERSION:-set-MCP_VERSION-to-the-release-under-test}
     depends_on:
       init:
         condition: service_completed_successfully

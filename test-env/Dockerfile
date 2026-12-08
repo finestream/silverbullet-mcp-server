@@ -20,7 +20,7 @@ RUN npm ci --omit=dev --omit=optional && npm cache clean --force
 COPY src ./src
 COPY scripts ./scripts
 COPY library ./library
-COPY config ./config
+COPY config/allowlist ./config/allowlist
 COPY test/lib ./test/lib
 COPY test-env ./test-env
 
