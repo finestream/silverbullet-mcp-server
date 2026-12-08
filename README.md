@@ -45,6 +45,7 @@ The server in `src/` serves the thirteen tools below as the authenticated user, 
 | [`config/`](config) | The shipped allowlist and examples of the credentials file, the access list and the allowed-files list |
 | [`test/`](test) | The release checks (a compose test instance, a bootstrap through the admin API, one check per assumption, a report per SilverBullet version) and, in `test/server/`, the server's integration tests against the same instance; in `test/library/`, the tests of the Proposals library in a browser client (`npm run test:library`) |
 | [`scripts/acceptance.ts`](scripts/acceptance.ts) | The acceptance test of a running server, from any machine that reaches it (*Acceptance test* below) |
+| [`test-env/`](test-env) | A release's test environment: SilverBullet, the server at the release under test and a synthetic seeded space, started with Docker Compose (*Test environment* below) |
 | [`Dockerfile`](Dockerfile), [`compose.example.yaml`](compose.example.yaml) | The image (`node:24-alpine`, non-root) and how to run it next to SilverBullet with secrets from files |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Lint, unit and integration tests, the check and the browser tests of the Proposals library, and a build of the image on every pull request; the image is pushed to `ghcr.io/finestream/silverbullet-mcp-server` on a version tag |
 
@@ -106,6 +107,22 @@ MCP_URL=https://mcp.example.org/mcp MCP_BEARER=… MCP_RAW_PAGE="A page with que
 ```
 
 `MCP_SPACE` selects a space other than the user's default; `MCP_OUTSIDE_PAGE` (default `Acceptance outside`) names a page the user may not create; `MCP_REPORT_PAGE` defaults to `MCP Server` and may be a path, like the server's setting of the same name. Exit code 0 when every check passed, 1 otherwise, 2 when the test could not run.
+
+## Test environment
+
+[`test-env/`](test-env) is a release's test environment: SilverBullet at the release the production space runs (`SB_IMAGE`, default `ghcr.io/silverbulletmd/silverbullet:3.0.1`), the server at the release under test (`MCP_VERSION`, required), and one space `personal` seeded with synthetic pages only (`test-env/seed/`), laid out like a real one, with the libraries of [finestream/silverbullet-libraries](https://github.com/finestream/silverbullet-libraries) at one commit (`LIBRARIES_REF`), the Proposals library and the index escape of this working copy. Its accounts are test accounts: the agents `Cloude` and `claude-code`, the scan user `silverbullet-mcp`, and `test-person` to sign in to SilverBullet. Their passwords, tokens and the acceptance test's bearer are generated inside the environment (volume `state`) and wiped with it; none is in the repository.
+
+It uses no bind mount, so it runs against a Docker daemon on another machine (`DOCKER_HOST=ssh://…`): the seed and the scripts go in through the image `tools`, built from the working copy. Run it from a working copy at the release's tag, so the acceptance test is the release's:
+
+```sh
+export MCP_VERSION=0.10.0 TEST_HOST=notes.example.org                  # the release under test, SilverBullet's name behind the proxy
+docker compose -f test-env/compose.yaml up -d --build --wait            # start (again: keeps the data, the tokens and what a tester changed)
+docker compose -f test-env/compose.yaml --profile acceptance run --rm acceptance   # the acceptance test, every line PASS
+docker compose -f test-env/compose.yaml run --rm --no-deps init node test-env/init.ts password   # test-person's SilverBullet password
+docker compose -f test-env/compose.yaml down -v                         # stop and wipe, once the release is taken in or dropped (needs no MCP_VERSION)
+```
+
+SilverBullet is routed through a Traefik on the external network `PROXY_NETWORK` (default `back`) at `https://$TEST_HOST` (default `notes.lab.example`; set it to the lab's name), behind the middleware `forward-auth@docker`. The server gets no route: the acceptance test reaches it on the project's own network as `http://silverbullet-mcp:4000/mcp`, as `claude-code`, with the access list built like a production one (write area `Agent/ZZ internal/Claude code/`, `Library/Config` denied). Without such a Traefik, create the network first (`docker network create back`). The project name is fixed (`silverbullet-mcp-test`), so any run can stop it. `npm run test:unit` checks the compose file and that the seed holds only synthetic pages.
 
 ## Configuration
 

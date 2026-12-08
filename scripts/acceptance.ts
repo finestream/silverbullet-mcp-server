@@ -123,7 +123,7 @@ async function main() {
   check(!report.isError, `read-note ${REPORT_PAGE}: readable`, report.isError ? report.text : `${text.length} characters`);
   if (!report.isError) {
     check(/\* Serving: yes/.test(text), `${REPORT_PAGE}: serving`, first(text.match(/\* Serving:.*/)?.[0] ?? "no Serving line"));
-    check(/\* Last scan: \d{4}-/.test(text), `${REPORT_PAGE}: a scan has run`, first(text.match(/\* Last scan:.*/)?.[0] ?? "no Last scan line"));
+    check(/\* Last (?:full )?scan: \d{4}-/.test(text), `${REPORT_PAGE}: a scan has run`, first(text.match(/\* Last (?:full )?scan:.*/)?.[0] ?? "no Last scan line"));
     check(/## Findings \(0\)/.test(text), `${REPORT_PAGE}: no findings`, first(text.match(/## Findings \(\d+\)/)?.[0] ?? "no Findings heading"));
     check(/## Files that are not pages \(0\)/.test(text), `${REPORT_PAGE}: no files outside the allowed-files list`, first(text.match(/## Files that are not pages \(\d+\)/)?.[0] ?? "no heading"));
   }
