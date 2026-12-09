@@ -1,0 +1,114 @@
+name: Unblock
+
+# When an issue is closed, for any reason, every open issue it blocked (issue
+# dependencies) that has no other open blocker moves on the Project
+# finestream/8 (the one pipeline.yml uses) from Blocked to Todo, and its own
+# status is set to Todo. An item in another column, or an issue not on the
+# Project, is left alone and logged.
+#
+# Nothing is checked out and nothing of an issue is run: only numbers and node
+# ids go into the steps, titles and bodies are never read. PROJECT_TOKEN (classic,
+# project scope only) is used in the step that moves the items and nowhere else.
+
+on:
+  issues:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: unblock-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  unblock:
+    runs-on: ubuntu-latest
+    permissions:
+      # Read the dependencies; set the status of an unblocked issue.
+      issues: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      CLOSED: ${{ github.event.issue.node_id }}
+      NUMBER: ${{ github.event.issue.number }}
+      PROJECT_OWNER: finestream
+      PROJECT_NUMBER: 8
+      FROM: Blocked
+      TO: Todo
+    steps:
+      # A blocker counts wherever it is: issueDependenciesSummary.blockedBy is
+      # GitHub's count of open blockers, those in other repositories included.
+      - name: The issues it blocked that have no other open blocker
+        id: free
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deps=$(gh api graphql -f id="$CLOSED" -f query='
+            query($id: ID!) { node(id: $id) { ... on Issue { blocking(first: 100) { totalCount nodes {
+              id number state repository { nameWithOwner }
+              issueDependenciesSummary { blockedBy }
+              blockedBy(first: 100) { nodes { id state } } } } } } }' --jq '.data.node.blocking')
+          echo "#$NUMBER blocked $(jq .totalCount <<<"$deps") issue(s)."
+          # Open blockers of each open dependent; the closed issue itself is not
+          # counted, in case the summary still has it open.
+          open=$(jq -c --arg c "$CLOSED" '[.nodes[] | select(.state == "OPEN")
+            | .open = ([.issueDependenciesSummary.blockedBy - ([.blockedBy.nodes[] | select(.id == $c and .state == "OPEN")] | length), 0] | max)
+            | {id, number, repo: .repository.nameWithOwner, open}]' <<<"$deps")
+          jq -r '.[] | "\(.repo)#\(.number): \(if .open == 0 then "no open blocker left" else "still \(.open) open blocker(s); stays" end)"' <<<"$open"
+          free=$(jq -c 'map(select(.open == 0) | del(.open))' <<<"$open")
+          echo "issues=$free" >> "$GITHUB_OUTPUT"
+
+      - name: Move them from Blocked to Todo on the Project
+        id: move
+        if: steps.free.outputs.issues != '[]'
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          ISSUES: ${{ steps.free.outputs.issues }}
+        run: |
+          set -euo pipefail
+          p=$(gh api graphql -F n="$PROJECT_NUMBER" -f o="$PROJECT_OWNER" -f query='
+            query($o: String!, $n: Int!) { user(login: $o) { projectV2(number: $n) {
+              id field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } } } }')
+          project=$(jq -r '.data.user.projectV2.id' <<<"$p")
+          field=$(jq -r '.data.user.projectV2.field.id' <<<"$p")
+          option=$(jq -r --arg c "$TO" '.data.user.projectV2.field.options[] | select(.name == $c) | .id' <<<"$p")
+          [ -n "$option" ] || { echo "::error::The Project has no column $TO."; exit 1; }
+          moved=()
+          for id in $(jq -r '.[].id' <<<"$ISSUES"); do
+            name=$(jq -r --arg i "$id" '.[] | select(.id == $i) | "\(.repo)#\(.number)"' <<<"$ISSUES")
+            items=$(gh api graphql -f id="$id" -f query='
+              query($id: ID!) { node(id: $id) { ... on Issue { projectItems(first: 50) { nodes {
+                id project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }' 2>&1) \
+              || { echo "::warning::$name: its Project items are not readable: $items"; continue; }
+            item=$(jq -c --arg p "$project" '.data.node.projectItems.nodes[] | select(.project.id == $p)' <<<"$items")
+            if [ -z "$item" ]; then echo "$name: not on the Project $PROJECT_OWNER/$PROJECT_NUMBER; left alone."; continue; fi
+            column=$(jq -r '.fieldValueByName.name // "no column"' <<<"$item")
+            if [ "$column" != "$FROM" ]; then echo "$name: in $column, not $FROM; left alone."; continue; fi
+            gh api graphql -f p="$project" -f i="$(jq -r .id <<<"$item")" -f f="$field" -f o="$option" -f query='
+              mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(
+                input: {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { projectV2Item { id } } }' >/dev/null
+            echo "$name: $FROM -> $TO"
+            moved+=("$id")
+          done
+          echo "moved=$(jq -nc --args '$ARGS.positional' -- ${moved[@]+"${moved[@]}"})" >> "$GITHUB_OUTPUT"
+
+      # The status of an issue does not follow its Project column by itself
+      # (checked when this workflow was written: it stayed Backlog after a move
+      # to Todo), so it is set here, with the workflow's token, which can set it
+      # in this repository only.
+      - name: Set their status to Todo
+        if: steps.move.outputs.moved != '' && steps.move.outputs.moved != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUES: ${{ steps.free.outputs.issues }}
+          MOVED: ${{ steps.move.outputs.moved }}
+        run: |
+          set -euo pipefail
+          jq -r --argjson m "$MOVED" '.[] | select(.id as $i | $m | index($i)) | "\(.repo) \(.number)"' <<<"$ISSUES" |
+          while read -r repo n; do
+            if [ "$repo" != "$GH_REPO" ]; then echo "::warning::$repo#$n: in another repository; its status is not set here."; continue; fi
+            status=$(gh api "repos/$repo/issues/$n" --jq '.status.name // ""')
+            if [ "$status" = "$TO" ]; then echo "$repo#$n: status already $TO"; continue; fi
+            set_to=$(gh api -X PATCH "repos/$repo/issues/$n" -f status="$TO" --jq '.status.name // ""' 2>&1) || true
+            if [ "$set_to" = "$TO" ]; then echo "$repo#$n: status ${status:-none} -> $TO"; else echo "::warning::$repo#$n: status not set to $TO: $set_to"; fi
+          done

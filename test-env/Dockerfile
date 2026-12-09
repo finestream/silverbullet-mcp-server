@@ -1,7 +1,9 @@
 # The tools of the test environment (test-env/compose.yaml): the init that
 # bootstraps SilverBullet and writes the MCP server's configuration, and the
-# acceptance test. Built from this working copy, so the seed, the libraries
-# and the scripts reach a Docker daemon on another machine without a bind mount.
+# acceptance test. Published with each release as
+# ghcr.io/finestream/silverbullet-mcp-server-test-tools:<version> (ci.yml), or
+# built from a working copy, so the seed, the libraries and the scripts reach a
+# Docker daemon on another machine without a bind mount.
 
 FROM node:24-alpine
 

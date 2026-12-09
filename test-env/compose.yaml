@@ -1,23 +1,32 @@
 # Test environment of a release (README, "Test environment"): SilverBullet at the
 # release Personal runs, the MCP server at the release under test, a seeded
-# synthetic space and test accounts only. Meant for the lab, started from a
-# working copy at the release's tag with DOCKER_HOST pointing at the lab:
+# synthetic space and test accounts only. Meant for the lab, with DOCKER_HOST
+# pointing at it; either this file fetched at a candidate's tag, whose images
+# are pulled:
+#
+#   MCP_VERSION=0.11.0-rc.1 docker compose -f compose.yaml up -d --wait
+#
+# or a working copy at the tag, which builds the image `tools` itself:
 #
 #   MCP_VERSION=0.10.0 docker compose -f test-env/compose.yaml up -d --build --wait
 #   MCP_VERSION=0.10.0 docker compose -f test-env/compose.yaml --profile acceptance run --rm acceptance
 #   docker compose -f test-env/compose.yaml down -v
 #
 # No bind mounts: the daemon may be on another machine, so the seed, the
-# libraries and the scripts go in through the image `tools` (built from this
-# working copy), and every secret is generated inside the environment, in the
-# volume `state`. SilverBullet is routed at https://${TEST_HOST} through the
-# lab's Traefik behind its sign-in; the MCP server gets no route: the
-# acceptance test reaches it on the project's own network.
+# libraries and the scripts go in through the image `tools` (published with
+# each release under its version, or built from a working copy), and every
+# secret is generated inside the environment, in the volume `state`.
+# SilverBullet is routed at https://${TEST_HOST} through the lab's Traefik
+# behind its sign-in; the MCP server gets no route: the acceptance test reaches
+# it on the project's own network.
 
 name: silverbullet-mcp-test
 
+# Pulled at the release under test; `--build` builds it from a working copy
+# instead. LIBRARIES_REF lives here only: CI reads it from this file for the
+# published image.
 x-tools: &tools
-  image: silverbullet-mcp-test-tools:local
+  image: ghcr.io/finestream/silverbullet-mcp-server-test-tools:${MCP_VERSION:-set-MCP_VERSION-to-the-release-under-test}
   build:
     context: ..
     dockerfile: test-env/Dockerfile
