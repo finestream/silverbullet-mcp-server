@@ -23,6 +23,13 @@ test("compose file: valid with sample values; stop and wipe work without the rel
   const cfg = JSON.parse(ok.stdout) as { name: string; services: Record<string, any>; networks: Record<string, any> };
   assert.equal(cfg.name, "silverbullet-mcp-test", "a fixed project name, so any run can stop it");
   assert.equal(cfg.services["silverbullet-mcp"].image, "ghcr.io/finestream/silverbullet-mcp-server:0.0.0-sample");
+  // The tools are pulled at the same version (a release publishes them), or built from a working copy with --build.
+  for (const name of ["secrets", "init", "acceptance"]) {
+    const svc = cfg.services[name];
+    assert.equal(svc.image, "ghcr.io/finestream/silverbullet-mcp-server-test-tools:0.0.0-sample", `${name}: the published tools image of the release`);
+    assert.equal(svc.build?.dockerfile, "test-env/Dockerfile", `${name}: --build still builds it`);
+    assert.match(svc.build?.args?.LIBRARIES_REF ?? "", /^[0-9a-f]{40}$/, `${name}: LIBRARIES_REF is one commit (ci.yml reads it from here)`);
+  }
   for (const [name, svc] of Object.entries(cfg.services)) {
     for (const v of svc.volumes ?? []) assert.equal(v.type, "volume", `${name}: no bind mounts (the daemon may be on another machine)`);
     assert.equal(svc.ports, undefined, `${name}: no published ports`);
@@ -41,6 +48,7 @@ test("compose file: valid with sample values; stop and wipe work without the rel
   }
   const unset = JSON.parse(compose(["config", "--format", "json"]).stdout) as { services: Record<string, any> };
   assert.match(unset.services["silverbullet-mcp"].image, /:set-MCP_VERSION-/);
+  assert.match(unset.services.secrets.image, /-test-tools:set-MCP_VERSION-/);
 });
 
 test("seed: synthetic pages only", () => {

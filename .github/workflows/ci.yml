@@ -40,11 +40,52 @@ jobs:
         if: always()
         run: docker compose -f test/compose.yaml down -v
 
+  acceptance:
+    # The acceptance test of this commit in its own test environment
+    # (test-env/compose.yaml): both images built here for the runner's platform,
+    # loaded and not pushed, then the same commands a tester runs. No route and no
+    # sign-in are tested: there is no Traefik here, only the network it expects.
+    name: Acceptance test in the test environment
+    runs-on: ubuntu-26.04
+    env:
+      # The tag both images get on the runner; the compose file names them by it.
+      MCP_VERSION: ci
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the server image
+        run: docker build -t "ghcr.io/finestream/silverbullet-mcp-server:$MCP_VERSION" .
+      # The same build as `up --build` from a working copy, with LIBRARIES_REF as
+      # the compose file defaults it.
+      - name: Build the tools image
+        run: docker compose -f test-env/compose.yaml build secrets
+      - name: The external network the environment expects
+        run: docker network create back
+      - name: Start the test environment
+        run: docker compose -f test-env/compose.yaml up -d --wait
+      - name: The acceptance test, every line PASS
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/acceptance.log"
+          status=0
+          docker compose -f test-env/compose.yaml --profile acceptance run --rm -T acceptance | tee "$log" || status=$?
+          # Besides the PASS lines the test prints only its heading, blank lines and
+          # its summary; anything else (FAIL, NOTE, a stack trace) fails the job.
+          other=$(grep -v -E '^(PASS  |Acceptance test of |All checks passed\.$|$)' "$log" || true)
+          if [ -n "$other" ]; then echo "::error::Lines that are not PASS:"; echo "$other"; exit 1; fi
+          grep -q '^PASS  ' "$log" || { echo "::error::No check passed."; exit 1; }
+          [ "$status" -eq 0 ] || { echo "::error::The acceptance test exited with $status."; exit 1; }
+      - name: Logs of the services
+        if: failure()
+        run: docker compose -f test-env/compose.yaml --profile acceptance logs --no-color --timestamps
+      - name: Stop and wipe the test environment
+        if: always()
+        run: docker compose -f test-env/compose.yaml --profile acceptance down -v
+
   test:
     # The required check `test` (ruleset "main (agents)"): every job it needs
     # passed. pipeline.yml reads the conclusion of this whole workflow.
     if: always()
-    needs: [check]
+    needs: [check, acceptance]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -56,17 +97,66 @@ jobs:
           for r in $RESULTS; do [ "$r" = success ] || exit 1; done
 
   image:
-    # A pull request builds the image without pushing it, so the steps of this
-    # job are tested before a release; only a tag logs in and pushes.
-    name: Build and push the image
-    needs: [check]
+    # A pull request builds both images without pushing them, so the steps of
+    # this job are tested before a release; only a version tag logs in and pushes.
+    # A release candidate vM.m.p-rc.N pushes M.m.p-rc.N only, so it never moves
+    # `latest` or `M.m`; the release vM.m.p, on the candidate's commit, pushes
+    # M.m.p, M.m and latest. The tools image of the test environment gets the
+    # version only, so test-env/compose.yaml at the tag pulls the matching one.
+    name: Build and push the images
+    needs: [check, acceptance]
     if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      kind: ${{ steps.tag.outputs.kind }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Every tag and main, for the checks of the version tag.
+          fetch-depth: 0
+      # Before anything is pushed: a tag that is not a release candidate or a
+      # release of the commit on main with the version of package.json stops here.
+      - name: Check the version tag
+        id: tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          n='(0|[1-9][0-9]*)'
+          if [[ "$TAG" =~ ^v$n\.$n\.$n-rc\.$n$ ]]; then kind=rc
+          elif [[ "$TAG" =~ ^v$n\.$n\.$n$ ]]; then kind=final
+          else echo "::error::$TAG is neither a release candidate vM.m.p-rc.N nor a release vM.m.p; nothing is pushed."; exit 1; fi
+          version=${TAG#v}
+          release=${version%%-rc.*}
+          git fetch --quiet origin "$DEFAULT"
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT" \
+            || { echo "::error::$TAG points at $GITHUB_SHA, which is not on $DEFAULT; tag a commit of $DEFAULT."; exit 1; }
+          pkg=$(jq -r .version package.json)
+          [ "$pkg" = "$release" ] \
+            || { echo "::error::$TAG is version $release, but package.json at $GITHUB_SHA says $pkg; raise the version on $DEFAULT first, then tag that commit."; exit 1; }
+          if [ "$kind" = final ]; then
+            rc=$(git tag --points-at HEAD | grep -E "^v${release//./\\.}-rc\.[0-9]+$" || true)
+            [ -n "$rc" ] \
+              || { echo "::error::No release candidate v$release-rc.N points at $GITHUB_SHA; tag and try a candidate first, then tag its commit $TAG."; exit 1; }
+            echo "Release $version of the candidate(s) $(echo $rc)."
+          fi
+          echo "$TAG: $kind $version"
+          { echo "kind=$kind"; echo "version=$version"; echo "minor=${release%.*}"; } >> "$GITHUB_OUTPUT"
+      # LIBRARIES_REF has one home, the compose file, so the published tools image
+      # and a local `--build` cannot differ.
+      - name: LIBRARIES_REF of the compose file
+        id: libs
+        run: |
+          set -euo pipefail
+          ref=$(env -u LIBRARIES_REF docker compose -f test-env/compose.yaml config --format json | jq -r '.services.secrets.build.args.LIBRARIES_REF')
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::LIBRARIES_REF of test-env/compose.yaml is not a commit: $ref"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         if: github.event_name != 'pull_request'
@@ -78,10 +168,12 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=ref,event=pr
+            type=raw,value=${{ steps.tag.outputs.version }},enable=${{ steps.tag.outputs.version != '' }}
+            type=raw,value=${{ steps.tag.outputs.minor }},enable=${{ steps.tag.outputs.kind == 'final' }}
+            type=raw,value=latest,enable=${{ steps.tag.outputs.kind == 'final' }}
       - uses: docker/build-push-action@v7
         with:
           context: .
@@ -89,3 +181,66 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
+      - uses: docker/metadata-action@v6
+        id: tools
+        with:
+          images: ghcr.io/${{ github.repository }}-test-tools
+          flavor: latest=false
+          tags: |
+            type=ref,event=pr
+            type=raw,value=${{ steps.tag.outputs.version }},enable=${{ steps.tag.outputs.version != '' }}
+          labels: |
+            org.opencontainers.image.title=silverbullet-mcp-server-test-tools
+            org.opencontainers.image.description=The init and the acceptance test of the test environment of silverbullet-mcp-server (test-env/compose.yaml)
+      # Context the repository root; BuildKit reads test-env/Dockerfile.dockerignore.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: test-env/Dockerfile
+          build-args: LIBRARIES_REF=${{ steps.libs.outputs.ref }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tools.outputs.tags }}
+          labels: ${{ steps.tools.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+
+  release:
+    # The GitHub release of a version tag, once both images are pushed: a
+    # candidate is a pre-release that never becomes `latest`, the release is
+    # marked latest. The notes start at the previous release, not at the candidate.
+    name: GitHub release
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.image.outputs.version }}
+      KIND: ${{ needs.image.outputs.kind }}
+    steps:
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          release=${VERSION%%-rc.*}
+          previous=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | { cat; echo "v$release"; } | sort -uV | grep -B1 -x "v$release" | grep -vx "v$release" || true)
+          image="ghcr.io/$GH_REPO"
+          if [ "$KIND" = rc ]; then
+            title="$VERSION (release candidate)"
+            flags=(--prerelease --latest=false)
+            tags="\`$VERSION\` only (\`latest\` and \`${release%.*}\` stay where they are)"
+          else
+            title="$VERSION"
+            flags=(--latest)
+            tags="\`$VERSION\`, \`${release%.*}\` and \`latest\`"
+          fi
+          printf '%s\n' \
+            "Images (both \`linux/amd64\` and \`linux/arm64\`):" "" \
+            "- \`$image:$VERSION\`, the server; tags pushed: $tags" \
+            "- \`$image-test-tools:$VERSION\`, the init and the acceptance test of the test environment" "" \
+            "Test environment: \`test-env/compose.yaml\` at \`$TAG\` with \`MCP_VERSION=$VERSION\` (README, *Test environment*)." \
+            > "$RUNNER_TEMP/notes"
+          gh release create "$TAG" --verify-tag --title "$title" --generate-notes ${previous:+--notes-start-tag "$previous"} \
+            --notes-file "$RUNNER_TEMP/notes" "${flags[@]}"
