@@ -179,15 +179,19 @@ Four files, the last optional, and a few variables. The files are re-read when t
 
 ## Tools
 
-`list-spaces`, `list-notes`, `read-note`, `read-multiple-notes`, `search-notes`, `create-note`, `edit-note`, `delete-note`, `render-note`, `screenshot-note`, with the names and inputs of v1 where they exist, plus a `space` parameter on each (default: the user's default space), and the proposal tools `propose-edit`, `propose-delete` and `propose-move`. `edit-note` needs the `revision` that `read-note` returned and has a `dryRun`.
+`list-spaces`, `list-notes`, `read-note`, `read-multiple-notes`, `search-notes`, `create-note`, `edit-note`, `delete-note`, `render-note`, `screenshot-note`, with the names and inputs of v1 where they exist, plus a `space` parameter on each (default: the user's default space), and the proposal tools `propose-edit`, `propose-delete`, `propose-move`, `update-proposal` and `withdraw-proposal`. `edit-note` needs the `revision` that `read-note` returned and has a `dryRun`.
 
 | Proposal tool | Arguments | What it checks before it writes the proposal page |
 |---|---|---|
 | `propose-edit` | those of `edit-note` (`filename`, `edits`, `expectedRevision`), `reason`, `name`, optional `group` | the target is at that revision; every old text occurs as often as expected, no two overlap; the resulting page passes the write filter. Answers with the diff, as the dry run of `edit-note` does |
 | `propose-delete` | `filename`, `expectedRevision`, `reason`, `name`, optional `group` | the target is at that revision |
 | `propose-move` | `filename`, `newName`, `expectedRevision`, `reason`, `name`, optional `group` | the target is at that revision; the user may read the new name, and nothing exists under it; the page passes the write filter there |
+| `update-proposal` | `name`, `expectedRevision` (the target's current one), optional `reason`, `group`, `edits` (edit proposals), `newName` (move proposals) | the proposal is open (not applied, rejected or withdrawn), exists and was written by this user; the target is tested again as the propose tool tests it. The page keeps its name and records `updated` |
+| `withdraw-proposal` | `name`, optional `reason` | the same; the page is deleted where the user has `d` on it, otherwise kept with `outcome: withdrawn`, and the review no longer lists it |
 
-None writes the target: each writes one proposal page, `<MCP_PROPOSALS_DIR><name>`, as the user, which a person reviews and applies with the library. They need `r` on the target, `w` on the proposal page and a reason that is not blank; a user who may write (or, for a delete, delete) the target is told to use `edit-note` (or `delete-note`). The target and a new name must be pages outside `CONFIG`, `Library/`, the proposal folder and the folder of the working copies. In a space without the library, or with a library of another version, only these three tools are refused, and the report page says so. The semantics, the SilverBullet calls and the rights each tool needs are in [docs/architecture.md](docs/architecture.md), *Tool surface*.
+`update-proposal` and `withdraw-proposal` write the page only if it is unchanged since they read it, so a proposal a person accepted or rejected in the meantime is refused, not overwritten. The author is the `author` the server wrote into the proposal page (pages written by an older server have none and cannot be changed this way); it identifies the writer to the server's tools, not to someone who may write the proposal folder by hand.
+
+None of the propose tools writes the target: each writes one proposal page, `<MCP_PROPOSALS_DIR><name>`, as the user, which a person reviews and applies with the library. They need `r` on the target, `w` on the proposal page and a reason that is not blank; a user who may write (or, for a delete, delete) the target is told to use `edit-note` (or `delete-note`). The target and a new name must be pages outside `CONFIG`, `Library/`, the proposal folder and the folder of the working copies. In a space without the library, or with a library of another version, only these three tools are refused, and the report page says so. The semantics, the SilverBullet calls and the rights each tool needs are in [docs/architecture.md](docs/architecture.md), *Tool surface*.
 
 ## Rendering
 

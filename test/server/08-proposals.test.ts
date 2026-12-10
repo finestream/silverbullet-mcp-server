@@ -99,7 +99,7 @@ test("propose-edit: writes a proposal page that the library lists and applies, a
   assert.match(r.data!.diff, /-\* a line/);
   assert.equal((await sb.read(T.admin, SPACE, `${page}.md`)).text, text, "the target is not written");
   const stored = parseProposal((await sb.read(T.admin, SPACE, `Proposals/${name}.md`)).text);
-  assert.deepEqual(stored, { action: "edit", target: page, revision, reason: "Watering moved.", group: "7", edits });
+  assert.deepEqual(stored, { action: "edit", target: page, revision, reason: "Watering moved.", group: "7", author: "alice", edits });
 
   // The library, in alice's runtime: it lists the proposal and applies it with alice's SilverBullet rights.
   await freshRuntime();
@@ -122,7 +122,7 @@ test("propose-delete and propose-move: the proposal pages carry the action, the 
   const d = await alice.call("propose-delete", { space: SPACE, filename: del.page, expectedRevision: del.revision, reason: "Replaced.", name: dName });
   assert.equal(d.isError, false, d.text);
   assert.match(d.data!.diff, /-Old\./);
-  assert.deepEqual(parseProposal((await sb.read(T.admin, SPACE, `Proposals/${dName}.md`)).text), { action: "delete", target: del.page, revision: del.revision, reason: "Replaced." });
+  assert.deepEqual(parseProposal((await sb.read(T.admin, SPACE, `Proposals/${dName}.md`)).text), { action: "delete", target: del.page, revision: del.revision, reason: "Replaced.", author: "alice" });
 
   const mov = await target("New.\nSecond line.\n");
   const to = `Notes/${unique("Moved")}`;
@@ -132,7 +132,7 @@ test("propose-delete and propose-move: the proposal pages carry the action, the 
   assert.match(m.data!.diff, /\+New\.\n\+Second line\./);
   assert.equal(m.data!.diffTruncated, false);
   assert.match(m.text, /moves .* to Notes\/.*\n[\s\S]*\+Second line\./, "the answer carries the page's text");
-  assert.deepEqual(parseProposal((await sb.read(T.admin, SPACE, `Proposals/${mName}.md`)).text), { action: "move", target: mov.page, to, revision: mov.revision, reason: "Ready.", group: "g" });
+  assert.deepEqual(parseProposal((await sb.read(T.admin, SPACE, `Proposals/${mName}.md`)).text), { action: "move", target: mov.page, to, revision: mov.revision, reason: "Ready.", group: "g", author: "alice" });
   assert.equal((await sb.read(T.admin, SPACE, `${mov.page}.md`)).status, 200, "the target stays where it is");
 });
 
@@ -187,6 +187,80 @@ test("propose-*: what could not be applied, or needs no proposal, is refused and
 
   const listed = (await sb.read(T.admin, SPACE, `${page}.md`)).text;
   assert.equal(listed, "one\n\none\n\ntwo\n", "no refusal wrote the target");
+});
+
+test("update-proposal and withdraw-proposal: an open proposal of the user's own is changed or taken back, and nothing else", async () => {
+  const { page, revision } = await target("one\n\ntwo\n");
+  const name = proposalName("Update me");
+  const made = await alice.call("propose-edit", { space: SPACE, filename: page, expectedRevision: revision, reason: "First.", name, edits: [{ oldText: "two", newText: "2" }] });
+  assert.equal(made.isError, false, made.text);
+
+  const upd = await alice.call("update-proposal", { space: SPACE, name, expectedRevision: revision, reason: "Second.", edits: [{ oldText: "two", newText: "II" }] });
+  assert.equal(upd.isError, false, upd.text);
+  assert.match(upd.data!.diff, /\+II/);
+  const stored = parseProposal((await sb.read(T.admin, SPACE, `Proposals/${name}.md`)).text);
+  assert.equal(stored.reason, "Second.");
+  assert.deepEqual(stored.edits, [{ oldText: "two", newText: "II", expectedMatches: 1 }]);
+  assert.equal(stored.author, "alice");
+  assert.ok(stored.updated && !Number.isNaN(Date.parse(stored.updated)), "the update is dated");
+
+  const refused: Array<[string, Promise<{ isError: boolean; text: string }>, RegExp]> = [
+    ["a missing proposal", alice.call("update-proposal", { space: SPACE, name: proposalName("Nothing"), expectedRevision: revision, reason: "r" }), /There is no proposal/],
+    ["a new name on an edit", alice.call("update-proposal", { space: SPACE, name, expectedRevision: revision, newName: "Notes/Elsewhere" }), /belongs to a move proposal/],
+    ["a stale target", alice.call("update-proposal", { space: SPACE, name, expectedRevision: "sha256:" + "00".repeat(32), reason: "r" }), /Revision conflict/],
+    ["an old text that is not there", alice.call("update-proposal", { space: SPACE, name, expectedRevision: revision, edits: [{ oldText: "absent", newText: "x" }] }), /./],
+    ["another user", bob.call("update-proposal", { space: SPACE, name, expectedRevision: revision, reason: "r" }), /no "w" on gamma\/Proposals\//],
+    ["another user withdrawing", bob.call("withdraw-proposal", { space: SPACE, name }), /no "w" on gamma\/Proposals\//],
+  ];
+  for (const [what, call, message] of refused) {
+    const r = await call;
+    assert.equal(r.isError, true, what);
+    assert.match(r.text, message, what);
+  }
+  assert.equal(parseProposal((await sb.read(T.admin, SPACE, `Proposals/${name}.md`)).text).reason, "Second.", "no refusal wrote the proposal");
+
+  // alice has no `d` in the proposal folder: the page is kept, marked, and the library no longer lists it
+  const w = await alice.call("withdraw-proposal", { space: SPACE, name, reason: "Not needed." });
+  assert.equal(w.isError, false, w.text);
+  assert.equal(w.data!.deleted, false);
+  const kept = parseProposal((await sb.read(T.admin, SPACE, `Proposals/${name}.md`)).text);
+  assert.equal(kept.outcome, "withdrawn");
+  assert.match(kept.reason, /Second\.\n\nWithdrawn: Not needed\./);
+  for (const call of [alice.call("withdraw-proposal", { space: SPACE, name }), alice.call("update-proposal", { space: SPACE, name, expectedRevision: revision, reason: "r" })]) {
+    const r = await call;
+    assert.equal(r.isError, true);
+    assert.match(r.text, /is withdrawn already/);
+  }
+});
+
+test("withdraw-proposal deletes the page where the user may delete it, and a proposal without an author is left alone", async () => {
+  const s = await startServer({ accessList: DEFAULT_ACCESS_LIST + "alice gamma Proposals/ rwd\n" });
+  const a = await connect(s.url, BEARERS.alice);
+  try {
+    const { page, revision } = await target("x\n");
+    const name = proposalName("Withdraw me");
+    assert.equal((await a.call("propose-delete", { space: SPACE, filename: page, expectedRevision: revision, reason: "r", name })).isError, false);
+    const w = await a.call("withdraw-proposal", { space: SPACE, name });
+    assert.equal(w.isError, false, w.text);
+    assert.equal(w.data!.deleted, true);
+    const gone = await sb.read(T.admin, SPACE, `Proposals/${name}.md`).then(
+      (r) => r.status === 404,
+      () => true,
+    );
+    assert.ok(gone, "the page is gone");
+
+    // a page written before the author was recorded
+    const old = proposalName("Old");
+    assert.equal((await a.call("propose-delete", { space: SPACE, filename: page, expectedRevision: revision, reason: "r", name: old })).isError, false);
+    const text = (await sb.read(T.admin, SPACE, `Proposals/${old}.md`)).text;
+    await sb.write(T.admin, SPACE, `Proposals/${old}.md`, text.replace(/^author: .*\n/m, ""));
+    const r = await a.call("withdraw-proposal", { space: SPACE, name: old });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /records no author/);
+  } finally {
+    await a.close();
+    await s.stop();
+  }
 });
 
 test("without the library, or with another version, only the proposal tools are refused, and the report page says so", async () => {

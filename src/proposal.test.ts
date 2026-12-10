@@ -72,6 +72,15 @@ test("library: missing, another version, another format or no frontmatter refuse
   assert.match(checkLibrary(`# Proposals\nversion: "1.2.0"\nproposalFormat: ${PROPOSAL_FORMAT}\n`, "1.2.0").problem!, /version \(none\)/, "only the frontmatter counts");
 });
 
+test("proposal: the author, the date of an update and a withdrawal outcome are written and read back", () => {
+  const base = ROUND_TRIPS["a plain edit"];
+  const extra = { ...base, author: "alice", updated: "2026-12-10T12:00:00.000Z", outcome: "withdrawn" };
+  const page = formatProposal(extra);
+  assert.match(page, /\ngroup: "12"\nauthor: "alice"\nupdated: "2026-12-10T12:00:00.000Z"\noutcome: "withdrawn"\nfence: /);
+  assert.deepEqual(parseProposal(page), extra);
+  assert.equal(parseProposal(formatProposal(base)).author, undefined, "a page without them reads without them");
+});
+
 test("folders: a target or new name inside the proposal folder or the working copies is refused", () => {
   const folders = { proposalsDir: "Proposals/", workingCopiesDir: "Working copies/" };
   assert.equal(outsideProposalFolders("Notes/Garden", folders), null);

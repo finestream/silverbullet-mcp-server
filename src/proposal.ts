@@ -11,6 +11,9 @@
 //   to: "Some/Other name"         move only
 //   revision: "sha256:…"          the target when the proposal was written
 //   group: "…"                    optional
+//   author: "…"                   the user who wrote it; only that user updates or withdraws it
+//   updated: "2026-…Z"            optional: when update-proposal last rewrote it
+//   outcome: "withdrawn"          optional: a page kept after its withdrawal; the review lists open proposals only
 //   fence: "~~~~"                 the fence of the blocks below
 //   ---
 //   ~~~~reason                    why, as text; may be empty
@@ -83,6 +86,12 @@ export type Proposal = {
   revision: string;
   reason: string;
   group?: string;
+  /** The user who wrote the proposal; absent from pages written before the field existed. */
+  author?: string;
+  /** When `update-proposal` last rewrote the page (ISO 8601). */
+  updated?: string;
+  /** Set on a page kept after its proposal was closed (`withdrawn` here; the library writes `applied` and `rejected`). */
+  outcome?: string;
   /** `edit`: the pairs, exactly as the agent gave them. */
   edits?: Edit[];
   /** `move`: the new page name. */
@@ -117,6 +126,9 @@ export function formatProposal(p: Proposal): string {
   if (!/^sha256:/.test(unquote(p.revision ?? ""))) throw new Error("the revision of the target is missing");
   lines.push(`revision: ${JSON.stringify(unquote(p.revision))}`);
   if (p.group !== undefined && p.group !== "") lines.push(`group: ${JSON.stringify(p.group)}`);
+  if (p.author !== undefined && p.author !== "") lines.push(`author: ${JSON.stringify(p.author)}`);
+  if (p.updated !== undefined && p.updated !== "") lines.push(`updated: ${JSON.stringify(p.updated)}`);
+  if (p.outcome !== undefined && p.outcome !== "") lines.push(`outcome: ${JSON.stringify(p.outcome)}`);
   const edits = p.action === "edit" ? (p.edits ?? []) : [];
   if (p.action === "edit" && edits.length === 0) throw new Error("an edit needs at least one pair");
   const fence = fenceFor([reason, ...edits.flatMap((e) => [e.oldText, e.newText])]);
@@ -161,6 +173,9 @@ export function parseProposal(text: string): Proposal {
   const reason = block(head.length);
   const base: Proposal = { action, target, revision: fm.revision, reason: reason.text };
   if (fm.group !== undefined) base.group = fm.group;
+  if (fm.author !== undefined) base.author = fm.author;
+  if (fm.updated !== undefined) base.updated = fm.updated;
+  if (fm.outcome !== undefined) base.outcome = fm.outcome;
   if (action === "move") base.to = fm.to;
   let pos = reason.next;
   if (action !== "edit") {
