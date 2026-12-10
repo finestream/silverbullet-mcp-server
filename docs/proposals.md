@@ -60,6 +60,20 @@ Three tools, beside the ten the server has. None writes the target.
 * **The page is written as the agent's user**, through the same route as `create-note`, so SilverBullet's history shows who proposed what.
 * **A second proposal on lines an open proposal already changes** cannot be made against the target as it is; it waits until the first is applied. The tools do not chain proposals.
 
+### Changing and withdrawing a proposal
+
+Two more tools, for a proposal that is still open: its page exists and has no `outcome` (a person's *Apply*, *Accept* and *Reject* delete the page or set one).
+
+| Tool | Arguments | Effect |
+|---|---|---|
+| `update-proposal` | `name`, `expectedRevision` of the target, optionally `reason`, `group`, `edits` (an edit) or `newName` (a move) | Rewrites the page under the same name with the new content, re-tested against the target as the propose tool tests it, and sets `updated`. With nothing else given it rebases the proposal onto the target's new revision |
+| `withdraw-proposal` | `name`, optionally `reason` | Deletes the page where the user has `d` on it; otherwise keeps it with `outcome: withdrawn` (the reason joins the proposal's reason) |
+
+* **Only the author.** The tools write `author` (the user's name) into every proposal page. Another user's call is refused, as is a page without an author (one written before this field). The field is not a security boundary against someone who may write the proposal folder by hand, who could write any page there; it keeps agents with the tools from touching each other's proposals.
+* **Open only.** A proposal that was applied, rejected or withdrawn, or that does not exist, is refused with that reason.
+* **No lost update.** The rewrite or deletion is conditional on the page being as it was read, so a person who accepted or rejected the proposal in between is not overridden.
+* **The format** gains the optional keys `author`, `updated` and `outcome` and stays at `format: 1`; the library ignores `author` and `updated`, and lists only proposals whose outcome is open, as it does for those it could not delete.
+
 ## 5. The library
 
 The library lives in this repository and is released with the server. It is code, so it is installed under `Library/` by the operator ([space-guidelines.md](space-guidelines.md)); the server never writes it. The operator installs and updates it with the Library Manager: the repository index of [finestream/silverbullet-libraries](https://github.com/finestream/silverbullet-libraries) (`REPO.md`) lists it with a link to `library/Proposals.md` here, so *Library: Install* offers it and *Library: Update* takes a new version. The version bump of a release carries the page's new version, so from the release on, `main` holds the page the server of that release checks for; a library change merged after a release shows up as an update before the server's next version. Its functions go on the allowlist like any other library's.

@@ -23,7 +23,7 @@ import { describeExotic, findExotic, type ExoticFinding } from "./filter/exotic.
 import { Follower, RefusedVariable, Unfollowable, type FollowDeps, type Followed } from "./follow.ts";
 import type { Credential } from "./credentials.ts";
 import { diffOf, prepareEdits, type Edit } from "./edit.ts";
-import { formatProposal, outsideProposalFolders, type Proposal } from "./proposal.ts";
+import { formatProposal, outsideProposalFolders, parseProposal, type Proposal } from "./proposal.ts";
 import { RuntimeError, SbError, SilverBullet, type SbFile } from "./sb.ts";
 import { codeHashes, type State } from "./state.ts";
 import type { VariableContext } from "./filter/variables.ts";
@@ -744,14 +744,23 @@ export function registerTools(server: McpServer, ctx: Context) {
   const PROPOSED = "Nothing was proposed.";
 
   /** A page a proposal may name as its target or new name (docs/proposals.md, section 4). */
-  const proposable = (space: string, file: string, what: string) => {
+  const proposable = (space: string, file: string, what: string, end = PROPOSED) => {
     if (!file.endsWith(".md")) throw new Refusal("file-type", `Refused by the file-type rule: a proposal changes pages (.md) only; ${what} "${file}" is another file type.`);
     notReportPage(file);
     const page = pageNameOf(file);
     const libraryOnly = state.libraryOnly(space);
-    if (isCodePlace(page, libraryOnly)) throw new Refusal("input", `${what} ${page} ${libraryOnly ? "lies in" : "is CONFIG or lies in"} Library/, where pages are code; a proposal changes data pages only. ${PROPOSED}`);
+    if (isCodePlace(page, libraryOnly)) throw new Refusal("input", `${what} ${page} ${libraryOnly ? "lies in" : "is CONFIG or lies in"} Library/, where pages are code; a proposal changes data pages only. ${end}`);
     const why = outsideProposalFolders(page, config);
-    if (why) throw new Refusal("input", `${what} ${why}; the library applies no proposal there. ${PROPOSED}`);
+    if (why) throw new Refusal("input", `${what} ${why}; the library applies no proposal there. ${end}`);
+  };
+
+  /** The page of a proposal in the proposal folder, from the name the agent gave; refuses a name that cannot be one. */
+  const proposalFileOf = (name: string, end = PROPOSED) => {
+    const proposal = normalizeName(`${config.proposalsDir}${name.replace(/^\/+/, "")}`);
+    nameRule(proposal, "the proposal name", end);
+    if (!proposal.endsWith(".md")) throw new Refusal("input", `The proposal name "${name}" ends in a file extension; give a page name without a dot in its last part. ${end}`);
+    notReportPage(proposal);
+    return proposal;
   };
 
   /**
@@ -759,41 +768,76 @@ export function registerTools(server: McpServer, ctx: Context) {
    * server's version, the target is a page a proposal may name, the user may read it and write
    * the proposal page, and the target is at the revision given. Returns the target as read.
    */
-  const proposalStart = async (args: { space?: string; filename: string; name: string; expectedRevision: string; reason: string }) => {
+  const proposalStart = async (args: { space?: string; filename: string; name: string; expectedRevision: string; reason: string }, end = PROPOSED) => {
     const s = resolveSpace(args.space);
     serving(s);
     const refusal = state.proposalsRefusal(s);
     if (refusal) throw new Refusal("proposals", refusal);
-    if (args.reason.trim() === "") throw new Refusal("input", `The reason is empty; say why the change is proposed, for the person who reviews it. ${PROPOSED}`);
+    if (args.reason.trim() === "") throw new Refusal("input", `The reason is empty; say why the change is proposed, for the person who reviews it. ${end}`);
     const file = normalizeName(args.filename);
-    proposable(s, file, "The target");
-    const proposal = normalizeName(`${config.proposalsDir}${args.name.replace(/^\/+/, "")}`);
-    nameRule(proposal, "the proposal name", PROPOSED);
-    if (!proposal.endsWith(".md")) throw new Refusal("input", `The proposal name "${args.name}" ends in a file extension; give a page name without a dot in its last part. ${PROPOSED}`);
-    notReportPage(proposal);
+    proposable(s, file, "The target", end);
+    const proposal = proposalFileOf(args.name, end);
     need(s, file, "r");
     need(s, proposal, "w");
     const original = await readText(s, file);
-    if (!original.etag || original.etag.startsWith("W/")) throw new Refusal("revision", `SilverBullet returned no strong revision; a proposal cannot be tied to the target. ${PROPOSED}`);
+    if (!original.etag || original.etag.startsWith("W/")) throw new Refusal("revision", `SilverBullet returned no strong revision; a proposal cannot be tied to the target. ${end}`);
     if (!sameRevision(original.etag, args.expectedRevision)) {
-      throw new Refusal("revision", `Revision conflict: ${file} is at ${revisionOf(original.etag)}, not ${revisionOf(args.expectedRevision.trim())}. Read it again before proposing. ${PROPOSED}`);
+      throw new Refusal("revision", `Revision conflict: ${file} is at ${revisionOf(original.etag)}, not ${revisionOf(args.expectedRevision.trim())}. Read it again before proposing. ${end}`);
     }
     return { s, file, page: pageNameOf(file), proposal, original, revision: revisionOf(original.etag)! };
   };
 
   /** Refuses a proposal the user could carry out with one of the other tools. */
-  const notOwnRight = async (s: string, file: string, right: Right, use: string) => {
+  const notOwnRight = async (s: string, file: string, right: Right, use: string, end = PROPOSED) => {
     if (effectiveRights(s, file, await spaceReadOnly(s)).has(right)) {
-      throw new Refusal("input", `User "${user.user}" has "${right}" on ${s}/${pageNameOf(file)} and makes this change itself: use ${use}. ${PROPOSED}`);
+      throw new Refusal("input", `User "${user.user}" has "${right}" on ${s}/${pageNameOf(file)} and makes this change itself: use ${use}. ${end}`);
     }
   };
 
   /** Writes the proposal page as the user, through the same checks as create-note; a name in use is refused. */
   const writeProposal = async (s: string, file: string, p: Proposal) => {
-    const text = formatProposal(p);
+    const text = formatProposal({ ...p, author: user.user });
     if (text.length > PAGE_LIMIT) throw new Refusal("input", `The proposal page would be longer than ${PAGE_LIMIT} characters. ${PROPOSED}`);
     const r = await createFile(s, file, text, false, `A proposal named ${pageNameOf(file)} exists already in ${s}; choose another name. ${PROPOSED}`, { control: "input", outcome: PROPOSED });
     return revisionOf(r.etag);
+  };
+
+  /**
+   * The checks of propose-edit that need the target: its edits applied, the result passing the
+   * write filter. Returns the diff and the counts.
+   */
+  const testEdit = async (s: string, file: string, original: string, edits: Edit[], end = PROPOSED) => {
+    let prepared: { content: string; counts: number[] };
+    try {
+      prepared = prepareEdits(original, edits, end);
+    } catch (e) {
+      throw new Refusal("input", (e as Error).message);
+    }
+    if (prepared.content === original) throw new Refusal("input", `The edits change nothing. ${end}`);
+    if (prepared.content.length > PAGE_LIMIT) throw new Refusal("input", `The page would be longer than ${PAGE_LIMIT} characters. ${end}`);
+    await checkContent(s, file, prepared.content, end, original);
+    return { counts: prepared.counts, ...diffOf(file, original, prepared.content) };
+  };
+
+  /** The checks of propose-move: the new name is a page the user may read, nothing exists under it, and the page passes the write filter there. */
+  const testMove = async (s: string, file: string, original: string, newName: string, end = PROPOSED) => {
+    const to = normalizeName(newName);
+    nameRule(to, "the new name", end);
+    proposable(s, to, "The new name", end);
+    if (to === file) throw new Refusal("input", `The new name is the page's name. ${end}`);
+    // Whether a page exists is told only where the user may read.
+    need(s, to, "r");
+    const taken = await sb.read(token, s, to).then(
+      () => true,
+      (e) => {
+        if (e instanceof SbError && e.status === 404) return false;
+        throw e;
+      },
+    );
+    if (taken) throw new Refusal("input", `${s}/${pageNameOf(to)} exists already; a move cannot replace a page. ${end}`);
+    await checkContent(s, to, original, end, original);
+    // the page as it will stand under its new name: all of it added
+    return { to: pageNameOf(to), ...diffOf(to, "", original) };
   };
 
   const proposalArgs = {
@@ -832,18 +876,9 @@ export function registerTools(server: McpServer, ctx: Context) {
     tool("propose-edit", async (args) => {
       const { s, file, page, proposal, original, revision } = await proposalStart(args);
       await notOwnRight(s, file, "w", "edit-note");
-      let prepared: { content: string; counts: number[] };
-      try {
-        prepared = prepareEdits(original.text, args.edits as Edit[], PROPOSED);
-      } catch (e) {
-        throw new Refusal("input", (e as Error).message);
-      }
-      if (prepared.content === original.text) throw new Refusal("input", `The edits change nothing. ${PROPOSED}`);
-      if (prepared.content.length > PAGE_LIMIT) throw new Refusal("input", `The page would be longer than ${PAGE_LIMIT} characters. ${PROPOSED}`);
-      await checkContent(s, file, prepared.content, PROPOSED, original.text);
-      const { diff, truncated } = diffOf(file, original.text, prepared.content);
+      const { counts, diff, truncated } = await testEdit(s, file, original.text, args.edits as Edit[]);
       const proposalRevision = await writeProposal(s, proposal, { action: "edit", target: page, revision, reason: args.reason, group: args.group, edits: args.edits as Edit[] });
-      const data = { space: s, proposal: pageNameOf(proposal), action: "edit", target: page, targetRevision: revision, revision: proposalRevision, replacements: prepared.counts, diff, diffTruncated: truncated };
+      const data = { space: s, proposal: pageNameOf(proposal), action: "edit", target: page, targetRevision: revision, revision: proposalRevision, replacements: counts, diff, diffTruncated: truncated };
       return result(data, `Proposed: ${s}/${pageNameOf(proposal)} edits ${page}\n${diff}${truncated ? "\n[Diff truncated]" : ""}`);
     }),
   );
@@ -885,26 +920,151 @@ export function registerTools(server: McpServer, ctx: Context) {
     },
     tool("propose-move", async (args) => {
       const { s, file, page, proposal, original, revision } = await proposalStart(args);
-      const to = normalizeName(args.newName);
-      nameRule(to, "the new name", PROPOSED);
-      proposable(s, to, "The new name");
-      if (to === file) throw new Refusal("input", `The new name is the page's name. ${PROPOSED}`);
-      // Whether a page exists is told only where the user may read.
-      need(s, to, "r");
-      const taken = await sb.read(token, s, to).then(
-        () => true,
-        (e) => {
-          if (e instanceof SbError && e.status === 404) return false;
-          throw e;
-        },
+      const { to, diff, truncated } = await testMove(s, file, original.text, args.newName);
+      const proposalRevision = await writeProposal(s, proposal, { action: "move", target: page, to, revision, reason: args.reason, group: args.group });
+      const data = { space: s, proposal: pageNameOf(proposal), action: "move", target: page, to, targetRevision: revision, revision: proposalRevision, diff, diffTruncated: truncated };
+      return result(data, `Proposed: ${s}/${pageNameOf(proposal)} moves ${page} to ${to}\n${diff}${truncated ? "\n[Diff truncated]" : ""}`);
+    }),
+  );
+
+  /** How every refusal of update-proposal and withdraw-proposal ends. */
+  const UNCHANGED = "The proposal is as it was.";
+
+  /**
+   * What update-proposal and withdraw-proposal check first: the space is served, the library is
+   * there, the proposal page exists, is open (docs/proposals.md, section 4) and was written by this user.
+   * `w` on the page is checked by the caller's write; `r` here.
+   */
+  const ownProposal = async (sp: string | undefined, name: string) => {
+    const s = resolveSpace(sp);
+    serving(s);
+    const refusal = state.proposalsRefusal(s);
+    if (refusal) throw new Refusal("proposals", refusal);
+    const file = proposalFileOf(name, UNCHANGED);
+    need(s, file, "r", "w");
+    const page = pageNameOf(file);
+    const read = await readText(s, file).catch((e) => {
+      if (e instanceof SbError && e.status === 404) throw new Refusal("input", `There is no proposal ${page} in ${s}; it may have been accepted, rejected or withdrawn. ${UNCHANGED}`);
+      throw e;
+    });
+    let proposal: Proposal;
+    try {
+      proposal = parseProposal(read.text);
+    } catch (e) {
+      throw new Refusal("input", `${page} is not a proposal this server can read (${(e as Error).message}). ${UNCHANGED}`);
+    }
+    if (proposal.outcome !== undefined && proposal.outcome !== "open") throw new Refusal("input", `The proposal ${page} is ${proposal.outcome} already. ${UNCHANGED}`);
+    if (proposal.author === undefined) throw new Refusal("input", `The proposal ${page} records no author (it was written before the server did), so no one may change it here. ${UNCHANGED}`);
+    if (proposal.author !== user.user) throw new Refusal("input", `The proposal ${page} was written by another user; only its author changes or withdraws it. ${UNCHANGED}`);
+    if (!read.etag || read.etag.startsWith("W/")) throw new Refusal("revision", `SilverBullet returned no strong revision for ${page}. ${UNCHANGED}`);
+    return { s, file, page, proposal, etag: read.etag };
+  };
+
+  /** Rewrites a proposal page, only if it is still the page that was read: a person who accepted or rejected it in between wins. */
+  const rewriteProposal = async (s: string, file: string, p: Proposal, etag: string) => {
+    const text = formatProposal(p);
+    if (text.length > PAGE_LIMIT) throw new Refusal("input", `The proposal page would be longer than ${PAGE_LIMIT} characters. ${UNCHANGED}`);
+    checkFileType(file);
+    const transcludes = await checkContent(s, file, text, UNCHANGED);
+    const w = await sb.write(token, s, file, text, { ifMatch: etag }).catch((e) => {
+      if (e instanceof SbError && (e.status === 412 || e.status === 404)) throw new Refusal("revision", `${pageNameOf(file)} changed or was closed while it was being rewritten (accepted, rejected, withdrawn or edited); read the proposals again. ${UNCHANGED}`);
+      throw e;
+    });
+    written(s, file, false, transcludes);
+    return revisionOf(w.etag);
+  };
+
+  server.registerTool(
+    "update-proposal",
+    {
+      title: "Update proposal",
+      description: `Change a proposal of the user's own that nobody has accepted or rejected yet: its reason, group, edits (propose-edit) or new name (propose-move). The proposal keeps its name, so links to it stay, and records when it was updated. The target is tested again, as the propose tools test it, and must be at expectedRevision; a call that changes nothing else rebases the proposal onto the target's new revision. Refused for a proposal that was applied, rejected, withdrawn or does not exist, or that another user wrote. The page is written only if nobody changed it since it was read.`,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: {
+        space,
+        name: z.string().min(1).max(200).describe("The proposal page's name, inside the server's proposal folder"),
+        expectedRevision: z.string().min(1).describe("The target's current revision, as read-note returns it"),
+        reason: z.string().max(100_000).optional().describe("The new reason; the old one stays when left out"),
+        group: z.string().min(1).max(200).optional().describe("The new group"),
+        edits: z
+          .array(
+            z
+              .object({
+                oldText: z.string().min(1).max(100_000).describe("Exact, case-sensitive text in the target"),
+                newText: z.string().max(100_000).describe("Literal replacement; may be empty"),
+                expectedMatches: z.number().int().min(1).max(10_000).default(1),
+              })
+              .strict(),
+          )
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("An edit proposal only: the new pairs, which replace all the old ones; matched against the target as it is"),
+        newName: z.string().min(1).optional().describe("A move proposal only: the page's new name"),
+      },
+    },
+    tool("update-proposal", async (args) => {
+      const own = await ownProposal(args.space, args.name);
+      const { s, file: proposalFile, page: name, proposal: old } = own;
+      if (args.edits !== undefined && old.action !== "edit") throw new Refusal("input", `${name} is a ${old.action} proposal; edits belong to an edit proposal. ${UNCHANGED}`);
+      if (args.newName !== undefined && old.action !== "move") throw new Refusal("input", `${name} is a ${old.action} proposal; a new name belongs to a move proposal. ${UNCHANGED}`);
+      const { file, page, original, revision } = await proposalStart({ space: s, filename: old.target, name: args.name, expectedRevision: args.expectedRevision, reason: args.reason ?? old.reason }, UNCHANGED);
+      const next: Proposal = { ...old, revision, reason: args.reason ?? old.reason, group: args.group ?? old.group, updated: new Date().toISOString() };
+      let data: Record<string, unknown>;
+      let diff: string;
+      let truncated: boolean;
+      if (old.action === "edit") {
+        await notOwnRight(s, file, "w", "edit-note", UNCHANGED);
+        next.edits = (args.edits as Edit[] | undefined) ?? old.edits;
+        const t = await testEdit(s, file, original.text, next.edits!, UNCHANGED);
+        ({ diff, truncated } = t);
+        data = { replacements: t.counts };
+      } else if (old.action === "delete") {
+        await notOwnRight(s, file, "d", "delete-note", UNCHANGED);
+        ({ diff, truncated } = diffOf(file, original.text, ""));
+        data = {};
+      } else {
+        const t = await testMove(s, file, original.text, args.newName ?? old.to!, UNCHANGED);
+        next.to = t.to;
+        ({ diff, truncated } = t);
+        data = { to: t.to };
+      }
+      const proposalRevision = await rewriteProposal(s, proposalFile, next, own.etag);
+      return result(
+        { space: s, proposal: name, action: old.action, target: page, targetRevision: revision, revision: proposalRevision, updated: next.updated, ...data, diff, diffTruncated: truncated },
+        `Updated: ${s}/${name} (${old.action} of ${page})\n${diff}${truncated ? "\n[Diff truncated]" : ""}`,
       );
-      if (taken) throw new Refusal("input", `${s}/${pageNameOf(to)} exists already; a move cannot replace a page. ${PROPOSED}`);
-      await checkContent(s, to, original.text, PROPOSED, original.text);
-      // the page as it will stand under its new name: all of it added
-      const { diff, truncated } = diffOf(to, "", original.text);
-      const proposalRevision = await writeProposal(s, proposal, { action: "move", target: page, to: pageNameOf(to), revision, reason: args.reason, group: args.group });
-      const data = { space: s, proposal: pageNameOf(proposal), action: "move", target: page, to: pageNameOf(to), targetRevision: revision, revision: proposalRevision, diff, diffTruncated: truncated };
-      return result(data, `Proposed: ${s}/${pageNameOf(proposal)} moves ${page} to ${pageNameOf(to)}\n${diff}${truncated ? "\n[Diff truncated]" : ""}`);
+    }),
+  );
+
+  server.registerTool(
+    "withdraw-proposal",
+    {
+      title: "Withdraw proposal",
+      description: "Take back a proposal of the user's own that nobody has accepted or rejected yet, so that the review no longer lists it. The page is deleted when the user may delete it (the `d` right); otherwise it is kept, marked `outcome: withdrawn`, with the optional reason added to the proposal's reason. Refused for a proposal that was applied, rejected, withdrawn or does not exist, or that another user wrote. Nothing is done if the page changed since it was read.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      inputSchema: {
+        space,
+        name: z.string().min(1).max(200).describe("The proposal page's name, inside the server's proposal folder"),
+        reason: z.string().max(100_000).optional().describe("Why the proposal is withdrawn"),
+      },
+    },
+    tool("withdraw-proposal", async (args) => {
+      const { s, file, page: name, proposal, etag } = await ownProposal(args.space, args.name);
+      const why = args.reason?.trim();
+      let deleted = false;
+      if (rightsOn(s, file).has("d")) {
+        await sb.delete(token, s, file, { ifMatch: etag }).catch((e) => {
+          if (e instanceof SbError && (e.status === 412 || e.status === 404)) throw new Refusal("revision", `${name} changed or was closed while it was being withdrawn (accepted, rejected or edited); read the proposals again. ${UNCHANGED}`);
+          throw e;
+        });
+        written(s, file, true);
+        deleted = true;
+      } else {
+        const note = why ? `${proposal.reason}\n\nWithdrawn: ${why}` : proposal.reason;
+        await rewriteProposal(s, file, { ...proposal, reason: note, outcome: "withdrawn", updated: new Date().toISOString() }, etag);
+      }
+      return result({ space: s, proposal: name, withdrawn: true, deleted, reason: why ?? null }, `Withdrawn: ${s}/${name} (${deleted ? "deleted" : "kept, marked withdrawn"})${why ? `; reason: ${why}` : ""}`);
     }),
   );
 
