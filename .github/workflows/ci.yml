@@ -166,6 +166,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/metadata-action@v6
         id: meta
+        if: steps.tag.outputs.kind != 'final'
         with:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
@@ -175,6 +176,7 @@ jobs:
             type=raw,value=${{ steps.tag.outputs.minor }},enable=${{ steps.tag.outputs.kind == 'final' }}
             type=raw,value=latest,enable=${{ steps.tag.outputs.kind == 'final' }}
       - uses: docker/build-push-action@v7
+        if: steps.tag.outputs.kind != 'final'
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
@@ -183,6 +185,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
       - uses: docker/metadata-action@v6
         id: tools
+        if: steps.tag.outputs.kind != 'final'
         with:
           images: ghcr.io/${{ github.repository }}-test-tools
           flavor: latest=false
@@ -194,6 +197,7 @@ jobs:
             org.opencontainers.image.description=The init and the acceptance test of the test environment of silverbullet-mcp-server (test-env/compose.yaml)
       # Context the repository root; BuildKit reads test-env/Dockerfile.dockerignore.
       - uses: docker/build-push-action@v7
+        if: steps.tag.outputs.kind != 'final'
         with:
           context: .
           file: test-env/Dockerfile
@@ -202,6 +206,14 @@ jobs:
           tags: ${{ steps.tools.outputs.tags }}
           labels: ${{ steps.tools.outputs.labels }}
           platforms: linux/amd64,linux/arm64
+      # A release builds nothing: it points its tags at the digests of the candidate.
+      - uses: actions/setup-node@v7
+        if: steps.tag.outputs.kind == 'final'
+        with:
+          node-version: 24
+      - name: Publish the candidate's images as the release
+        if: steps.tag.outputs.kind == 'final'
+        run: node scripts/promote-release.ts "${{ steps.tag.outputs.version }}" "${{ github.repository }}"
 
   release:
     # The GitHub release of a version tag, once both images are pushed: a
