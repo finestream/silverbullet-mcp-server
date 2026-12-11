@@ -45,7 +45,7 @@ Two more facts shape the design. People do not write proposals: a person who may
 
 ## 4. The tools
 
-Three tools, beside the ten the server has. None writes the target.
+Five tools, beside the ten the server has. None writes the target. Three make a proposal; the two that change or withdraw one follow [below](#changing-and-withdrawing-a-proposal).
 
 | Tool | Arguments | What it checks |
 |---|---|---|
