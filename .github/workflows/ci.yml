@@ -97,12 +97,14 @@ jobs:
           for r in $RESULTS; do [ "$r" = success ] || exit 1; done
 
   image:
-    # A pull request builds both images without pushing them, so the steps of
-    # this job are tested before a release; only a version tag logs in and pushes.
+    # A pull request builds both images without pushing them, so the build steps
+    # are tested before a candidate; only a version tag logs in and publishes.
     # A release candidate vM.m.p-rc.N pushes M.m.p-rc.N only, so it never moves
-    # `latest` or `M.m`; the release vM.m.p, on the candidate's commit, pushes
-    # M.m.p, M.m and latest. The tools image of the test environment gets the
-    # version only, so test-env/compose.yaml at the tag pulls the matching one.
+    # `latest` or `M.m`. The release vM.m.p, on the candidate's commit, builds
+    # nothing: it points M.m.p, M.m and latest at the candidate's images, in steps
+    # that run on a release tag only (scripts/promote-release.ts has unit tests).
+    # The tools image of the test environment gets the version only, so
+    # test-env/compose.yaml at the tag pulls the matching one.
     name: Build and push the images
     needs: [check, acceptance]
     if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
