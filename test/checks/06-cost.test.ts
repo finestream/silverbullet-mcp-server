@@ -67,6 +67,7 @@ test("cost: the write filter checks a 50 KB page with ~200 directives in well un
  * off the allowlist, which must never be accepted.
  */
 const fill = (unit: string, bytes: number) => unit.repeat(Math.ceil(bytes / unit.length));
+const PLAIN = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore.\n\n";
 const SHAPES: Array<{ name: string; page: string; calls?: boolean }> = [
   { name: "typical page, 50 KB", page: fill(chunk, 50 * 1024) },
   { name: "typical page, 1 MB", page: fill(chunk, 1024 * 1024) },
@@ -86,6 +87,16 @@ const SHAPES: Array<{ name: string; page: string; calls?: boolean }> = [
   { name: "20 000 image openers ![a](, 100 KB", page: "![a](".repeat(20_000) },
   { name: "50 000 link openers [[", page: "[[a".repeat(50_000) },
   { name: "50 000 backticks", page: "`a".repeat(50_000) },
+  { name: "5 MB of text, no directive (beyond what an agent may write; the scan reads such pages)", page: fill(PLAIN, 5_000_000) },
+  { name: "5 MB of text with a directive every 120 characters", page: fill(PLAIN + "x ${1 + 2}\n\n", 5_000_000) },
+  { name: "20 000 unclosed baked markers <!--#lua", page: "<!--#lua 1\n".repeat(20_000) },
+  { name: "20 000 unclosed attributes [k:", page: "x [k: v\n".repeat(20_000) },
+  { name: "20 000 unclosed hashtags #[[", page: "x #[[a\n".repeat(20_000) },
+  { name: "20 000 HTML blocks never closed", page: "<div>\nx\n".repeat(20_000) },
+  { name: "20 000 footnote labels [^", page: "x [^a ".repeat(20_000) },
+  { name: "5 000 code spans holding an unclosed ${", page: "top\n\n" + "`${` ".repeat(5_000) + "\n" },
+  { name: "20 000 code spans holding an unclosed ${", page: "top\n\n" + "`${` ".repeat(20_000) + "\n" },
+  { name: "10 000 code spans `${HOME}`", page: "top\n\n" + "Set `${HOME}` here. ".repeat(10_000) + "\n" },
 ];
 
 test("cost: the shapes that cost the filter most end in a verdict within the shipped limit, or are refused as not checked in time; none that holds a call is accepted", async (t) => {
@@ -100,7 +111,8 @@ test("cost: the shapes that cost the filter most end in a verdict within the shi
     );
     const ms = performance.now() - t0;
     t.diagnostic(`measure: filter, ${name} (${Math.round(page.length / 1024)} KB) = ${ms.toFixed(0)} ms, ${verdict}`);
-    if (ms > CHECK_TIMEOUT + 1000) wrong.push(`${name}: ${ms.toFixed(0)} ms`);
+    // A page over the limit ends soon after it, as not checked in time: the limit, the worker's grace to answer (250 ms), and a margin for a busy host.
+    if (ms > CHECK_TIMEOUT + 250 + 500) wrong.push(`${name}: ${ms.toFixed(0)} ms, past the limit and its grace`);
     if (verdict.startsWith("error")) wrong.push(`${name}: ${verdict}`);
     if (calls && verdict === "accepted") wrong.push(`${name}: accepted`);
   }

@@ -118,7 +118,16 @@ const never: Tick = () => false;
  * The page variables of a page and the verdict on each. `ctx` undefined: nothing is known about the
  * space, and every definition is refused. `tick` says that the time limit is over.
  */
+/** Never throws: definitions it cannot follow to their end count as not judged in time, which refuses the page. */
 export function pageVariables(source: string, allow: Allowlist, ctx: VariableContext | undefined, tick: Tick = never): PageVariables {
+  try {
+    return pageVariablesOrThrow(source, allow, ctx, tick);
+  } catch {
+    return { allowed: new Map(), refused: new Map(), timedOut: true };
+  }
+}
+
+function pageVariablesOrThrow(source: string, allow: Allowlist, ctx: VariableContext | undefined, tick: Tick): PageVariables {
   if (!ANY_DEFINITION.test(source)) return NO_VARIABLES;
   const found = findDefinitions(source, tick);
   if (found === "time") return { allowed: new Map(), refused: new Map(), timedOut: true };

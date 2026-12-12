@@ -18,7 +18,7 @@ import { parser as luaParser } from "./vendor/silverbullet/parse-lua.js";
 import type { SyntaxNode } from "@lezer/common";
 import { parseMarkdown } from "./markdown.ts";
 import { isNeverAllowed, type Allowlist } from "./allowlist.ts";
-import { argumentsOf, calleePath, checkExpression, lineIndex, scanDirective, BAKED_OPEN, type Budget } from "./filter.ts";
+import { argumentsOf, calleePath, checkExpression, faultDetail, lineIndex, scanDirective, BAKED_OPEN, type Budget } from "./filter.ts";
 import { judgeParts, type JoinPart } from "./join.ts";
 import { definedNames, isDefined, prepare, type DefinedNames, type PageVariables, type Place } from "./variables.ts";
 
@@ -36,6 +36,7 @@ export const REASONS = {
   "make-text": { text: "shown text may not be made by text-changing functions" },
   "yaml-plain": { text: "data must be plain YAML scalars" },
   time: { text: "the check must end within the time limit" },
+  complex: { text: "the check must be able to follow the page to its end" },
   variable: { text: "a page variable must be one the rule allows, used as it allows" },
   "code-fence": { text: "an expression in a fenced block must pass the filter or run nothing" },
   "code-span": { text: "an expression in code must pass the filter or run nothing" },
@@ -151,7 +152,11 @@ export function judgePage(source: string, page: string, allow: Allowlist, option
   const t0 = performance.now();
   const deadline = new Deadline(options.timeLimitMs);
   const judge = new Judge(source, page, allow, deadline, options.variables, options.libraryRoots);
-  judge.run();
+  try {
+    judge.run();
+  } catch (e) {
+    judge.reasons.push({ id: "complex", page, line: 0, from: 0, to: Math.min(source.length, 2), detail: faultDetail(e) });
+  }
   return {
     page,
     reasons: judge.reasons,
@@ -164,7 +169,11 @@ export function judgePage(source: string, page: string, allow: Allowlist, option
 /** The reasons the rule finds in a page's or file's name: a directive in it is shown by every list that names the page. */
 export function judgeName(name: string, allow: Allowlist, options: RuleOptions): Reason[] {
   const judge = new Judge("", name, allow, new Deadline(options.timeLimitMs));
-  judge.judgeNameOnly();
+  try {
+    judge.judgeNameOnly();
+  } catch (e) {
+    judge.reasons.push({ id: "complex", page: name, line: 0, from: 0, to: 0, detail: faultDetail(e) });
+  }
   return judge.reasons;
 }
 

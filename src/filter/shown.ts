@@ -20,7 +20,7 @@
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { parseMarkdown } from "./markdown.ts";
 import { added, findExotic, type ExoticFinding } from "./exotic.ts";
-import { analysePage, lineIndex, scanDirective, VARIABLE_RULE, type Analysis, type Budget, type Violation } from "./filter.ts";
+import { analysePage, faultDetail, lineIndex, scanDirective, TOO_COMPLEX, VARIABLE_RULE, type Analysis, type Budget, type Violation } from "./filter.ts";
 import { judgePage, type Judgement, type ReasonId } from "./rule.ts";
 import type { Allowlist } from "./allowlist.ts";
 import { pageVariables, type VariableContext } from "./variables.ts";
@@ -76,6 +76,7 @@ export const WORDS: Record<ReasonId, { rule: string; text: string }> = {
   unclosed: { rule: "shown-text", text: "text the write filter cannot check completely" },
   cr: { rule: "shown-text", text: "text the write filter cannot check completely" },
   time: { rule: "timeout", text: "the check did not end within the time limit" },
+  complex: { rule: "too-complex", text: "the page nests too deeply for the write filter to check" },
   variable: { rule: "page-variable", text: "a page variable the write filter refuses, or one used in a way it refuses" },
 };
 
@@ -127,7 +128,20 @@ const LINKISH = /[[\]<@]|:\/\//;
  * its own time. Scoping, which follows, does not parse again: what is left is linear and stays within the
  * worker's grace.
  */
+/**
+ * The filter and the rule as one verdict. Never throws: a page that any part cannot follow to its end
+ * is refused as a whole (`too-complex`, scope `space`), so that no caller can take a throw for an acceptance.
+ */
 export function analyseShown(source: string, page: string, allow: Allowlist, timeLimitMs: number, variables?: VariableContext, baseline?: string): ShownAnalysis {
+  try {
+    return analyseShownOrThrow(source, page, allow, timeLimitMs, variables, baseline);
+  } catch (e) {
+    const v: Violation = { rule: TOO_COMPLEX, detail: faultDetail(e), line: 0, from: 0, to: Math.min(source.length, 2) };
+    return { analysis: { violations: [v], directives: 0, transclusions: [] }, findings: [{ ...v, scope: "space", variable: false }], timedOut: false, directives: 0, exotic: [], codeIsCode: false };
+  }
+}
+
+function analyseShownOrThrow(source: string, page: string, allow: Allowlist, timeLimitMs: number, variables?: VariableContext, baseline?: string): ShownAnalysis {
   const t0 = performance.now();
   const until = t0 + timeLimitMs;
   const tick = () => performance.now() > until;

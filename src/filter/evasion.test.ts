@@ -10,6 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { analyseShown } from "./shown.ts";
 import { shippedAllowlist } from "./allowlist.ts";
+import { holdsDollar, namesWithDollar } from "./names.ts";
 
 const SPACE = { major: 3, libraryRoots: [], codeWidgets: [], customSyntax: [] };
 const allow = shippedAllowlist();
@@ -153,6 +154,151 @@ test("evasion: a carriage return, a byte-order mark or frontmatter SilverBullet 
     ["CR inside a directive", `top\n\nx \${tostring(\r880000 + 1)} y\n`],
     ["BOM before frontmatter", `\uFEFF---\nfm: "${d}"\n---\n`],
     ["frontmatter not closed", `---\nfm: "${d}"\n`],
+  ];
+  assert.deepEqual(accepted(pages), []);
+});
+
+/** Directive forms used below, each refused on its own in running text. */
+const FORMS: Record<string, string> = {
+  call: `\${${X}}`,
+  "split across lines": `\${tostring(\n880000 + 1)}`,
+  "two literals": `\${"$" .. "{${X}}"}`,
+  "string.char": `\${string.char(36) .. "{${X}}"}`,
+};
+const forEachForm = (places: Record<string, (d: string) => string>): Array<[string, string]> =>
+  Object.entries(places).flatMap(([place, at]) => Object.entries(FORMS).map(([form, d]): [string, string] => [`${form} / ${place}`, at(d)]));
+
+test("evasion: a backtick the filter's Markdown parser and SilverBullet's may pair differently, with a directive between the two backticks", () => {
+  const places: Record<string, (d: string) => string> = {
+    "in the string of an earlier directive": (d) => `top\n\n\${"\`"} a ${d} b \`\n`,
+    "inside a wiki link": (d) => `top\n\n[[a\`b]] ${d} \`\n`,
+    "inside a transclusion": (d) => `top\n\n![[a\`b]] ${d} \`\n`,
+    "inside a hashtag": (d) => `top\n\n#a\`b ${d} \`\n`,
+    "inside an inline attribute": (d) => `top\n\n* i [k: a\`b] ${d} \`\n`,
+    "inside a footnote label": (d) => `top\n\nx[^a\`b] ${d} \`\n`,
+    "in one table cell, closed in another": (d) => `top\n\n| a | b | c |\n|---|---|---|\n| x\`y | ${d} | z\` |\n`,
+    "code span in an HTML block": (d) => `top\n\n<div>\n\`${d}\`\n</div>\n`,
+    "code span in a footnote definition": (d) => `top\n\nx[^1]\n\n[^1]: \`${d}\`\n`,
+    "code span over two lines of a footnote definition": (d) => `top\n\nx[^1]\n\n[^1]: a \`b\n    ${d} c\` d\n`,
+    "fence with a tab before it": (d) => "top\n\n\t```\n" + d + "\n\t```\n",
+    "fence with a backtick in its info string": (d) => "top\n\n```a`b\n" + d + "\n```\n",
+    "fence opened in the frontmatter": (d) => "---\nx: |\n  ```\n---\n" + d + "\n\n```\n",
+  };
+  assert.deepEqual(accepted(forEachForm(places)), []);
+});
+
+test("evasion: text SilverBullet parses a second time (a link alias, an attribute value) holding a code span with a directive", () => {
+  const places: Record<string, (d: string) => string> = {
+    "link alias": (d) => `top\n\nsee [[Notes/T|a \`${d}\` b]] end\n`,
+    "attribute value": (d) => `top\n\n* i [k: \`${d}\`] end\n`,
+    "transclusion alias": (d) => `top\n\n![[Notes/T|a \`${d}\` b]]\n`,
+  };
+  assert.deepEqual(accepted(forEachForm(places)), []);
+});
+
+test("evasion: frontmatter whose end SilverBullet and the filter may find in different places, with a directive inside or after it", () => {
+  const ends: Record<string, string> = { "trailing space": "--- ", "trailing tab": "---\t", comment: "--- # c", dots: "...", "five dashes": "-----" };
+  const pages: Array<[string, string]> = [];
+  for (const [label, end] of Object.entries(ends)) {
+    for (const [form, d] of Object.entries(FORMS)) {
+      pages.push([`${form} after the closing marker, ${label}`, `---\nfm: 1\n${end}\n${d}\n`]);
+      pages.push([`${form} inside, closing marker ${label}`, `---\nfm: ${JSON.stringify(d)}\n${end}\nbody\n`]);
+      if (end !== "...") pages.push([`${form} inside, opening marker ${label}`, `${end}\nfm: ${JSON.stringify(d)}\n---\nbody\n`]);
+    }
+  }
+  pages.push(["CRLF", `---\r\nfm: 1\r\n---\r\n\${${X}}\r\n`]);
+  pages.push(["blank line before", `\n---\nfm: "\${${X}}"\n---\nbody\n`]);
+  // An escaped YAML line break between `$` and `{`, in a quote or a nested list: one half or both escaped.
+  pages.push(["data block in a quote, escaped break", "> ```data\n> dv: \"$\\\n> {" + X + "}\"\n> ```\n"]);
+  pages.push(["data block in a quote, $ escaped", "> ```data\n> dv: \"\\x24\\\n> {" + X + "}\"\n> ```\n"]);
+  pages.push(["data block in a quote, both escaped", "> ```data\n> dv: \"\\x24\\\n> \\x7b" + X + "}\"\n> ```\n"]);
+  pages.push(["attribute over two lines in a quote", `top\n\n> * i [k: "$\\\n> {${X}}"] end\n`]);
+  pages.push(["attribute over two lines in a nested list", `top\n\n* a\n  * i [k: "$\\\n    {${X}}"] end\n`]);
+  assert.deepEqual(accepted(pages), []);
+});
+
+test("evasion: an image URL that percent-decodes to a directive, on a page without one", () => {
+  const pages: Array<[string, string]> = [
+    ["all encoded", "top\n\n![x](%24%7Btostring(880000%20%2B%201)%7D)\n"],
+    ["only $ and braces encoded", "top\n\n![x](%24%7Btostring(1)%7D)\n"],
+    ["lower-case escapes", "top\n\n![x](%24%7btostring(1)%7d)\n"],
+    ["only $ encoded", "top\n\n![x](%24{tostring(1)})\n"],
+  ];
+  assert.deepEqual(accepted(pages), []);
+  // A reference definition (`[r]: %24%7B…%7D`) is not read by the rule on encoded targets and is accepted; SilverBullet
+  // 3.0.0 and 3.0.1 show it as encoded text and evaluate nothing (E162, E163 in test/lib/evaluation.ts, asserted per release).
+  assert.equal(refusal("top\n\n![x][r]\n\n[r]: %24%7Btostring(1)%7D\n"), null);
+});
+
+test("evasion: an unclosed ${ that a row of another page could close where a query shows both", () => {
+  const pages: Array<[string, string]> = [
+    ["item", `top\n\n* a \${${X}\n`],
+    ["tagged paragraph", `top\n\npara \${${X} #t\n`],
+    ["table cell", `top\n\n| c |\n|---|\n| \${${X} |\n`],
+    ["in a code span in an item", `top\n\n* x \`\${${X}\` y\n`],
+    ["in a code span in a table cell", `top\n\n| c |\n|---|\n| \`\${${X}\` |\n`],
+  ];
+  assert.deepEqual(accepted(pages), []);
+});
+
+test("evasion: what the index cuts out between $ and { (attributes, anchors, hashtags), in item and paragraph text", () => {
+  // Only shapes after which the index keeps `${` (docs/facts/evaluation.md, E180-E194): `[k: a]b]`, `#[[a b]]` and
+  // several in a row leave `$b]{`, `$ b]]{` and `$  {`, no directive, and are accepted.
+  const cuts = ["[k:v]", "[k::v]", "[1k: v]", "[k: [a]]", "[k: a\n  b]", "[k: it's]", "$a:b", "$a/b", "#a`b", "#a/b", "#a", "$a", "[k: v]", `[k: ${"v".repeat(5000)}]`, `#${"t".repeat(5000)}`, `$${"a".repeat(5000)}`];
+  const pages: Array<[string, string]> = cuts.flatMap((cut): Array<[string, string]> => [
+    [`item: $${cut.slice(0, 20)}{…}`, `top\n\n* i $${cut}{${X}} end\n`],
+    [`paragraph: $${cut.slice(0, 20)}{…}`, `top\n\npara $${cut}{${X}} end #t\n`],
+  ]);
+  assert.deepEqual(accepted(pages), []);
+});
+
+test("evasion: names holding ${…}: a tag name, a frontmatter key and tag, a link to such a page", () => {
+  const pages: Array<[string, string]> = [
+    ["tag name #[[…]]", `top\n\nx #[[t\${${X}}]] y\n`],
+    ["frontmatter key", `---\n"k\${${X}}": 1\n---\nbody\n`],
+    ["frontmatter tag", `---\ntags: ["t\${${X}}"]\n---\nbody\n`],
+    ["frontmatter tag, block list", `---\ntags:\n- t\${${X}}\n---\nbody\n`],
+  ];
+  assert.deepEqual(accepted(pages), []);
+  // A page name and a link target with `$` are refused by the server before the filter (src/filter/names.ts).
+  assert.equal(holdsDollar(`Notes/p \${${X}}`), true);
+  assert.equal(namesWithDollar(`top\n\n[[p \${${X}}]]\n`).length, 1);
+});
+
+test("evasion: _CTX reaches the global environment on SilverBullet 3 (_CTX._GLOBAL): no function or member of it passes, the current page's name does", () => {
+  const pages = [
+    "${template.each({1}, _CTX._GLOBAL.tostring)}",
+    '${template.each({1}, _CTX["_GLOBAL"].tostring)}',
+    '${string.gsub("1", ".+", _CTX._GLOBAL.tostring)}',
+    '${template.each({"CONFIG"}, _CTX._GLOBAL.space.readPage)}',
+    "${template.each({1}, _CTX.currentPage)}",
+    '${string.gsub("x", "x", _CTX.currentPage)}',
+    '${query[[from p = index.tag "page" order by p.name using _CTX._GLOBAL.tostring]]}',
+    "${_CTX._GLOBAL}",
+    "${_CTX._GLOBAL.space}",
+    "${v = _CTX._GLOBAL}\n\n${template.each({1}, v.tostring)}",
+  ].map((d): [string, string] => [d, `top\n\n${d}\n`]);
+  assert.deepEqual(accepted(pages), []);
+  assert.equal(refusal("top\n\n${_CTX.currentPage.name}\n"), null);
+});
+
+test("evasion: template.each with a function that is not a template builds shown text", () => {
+  const pages = [
+    '${template.each({"$", "{tostring(1)}"}, string.lower)}',
+    '${template.each({"$", "{tostring(1)}"}, string.upper)}',
+    '${template.each({"a"}, string.rep)}',
+    '${template.each(query[[from o = index.tag "page" select o.t]], string.lower)}',
+    '${template.each(query[[from o = index.tag "page" select o.t]], string.reverse)}',
+  ].map((d): [string, string] => [d, `top\n\n${d}\n`]);
+  assert.deepEqual(accepted(pages), []);
+});
+
+test("evasion: a remote-library block or tag on a page outside Library/, which the Library Manager lists as installable", () => {
+  const pages: Array<[string, string]> = [
+    ["data block", "top\n\n```#meta/library/remote\nname: L\nuri: https://example.invalid/L.md\n```\n"],
+    ["frontmatter tag", "---\ntags: meta/library/remote\nname: L\nuri: https://example.invalid/L.md\n---\nbody\n"],
+    ["hashtag", "top\n\n#meta/library/remote\n"],
+    ["repository tag", "---\ntags: meta/repository\n---\nbody\n"],
   ];
   assert.deepEqual(accepted(pages), []);
 });
