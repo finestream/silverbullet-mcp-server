@@ -332,7 +332,9 @@ class Judge {
       this.judgeText(decoded.text, "data", map);
     }
 
-    // Attribute values and link targets are judged as data.
+    // Attribute values and link targets are judged as data. Between the per-construct loops no one
+    // line holds a fault, so a fault here is the page as a whole (line 0), not the last construct's line.
+    this.at = -1;
     const scan = new IndexScan(text, () => this.timeUp());
     for (const a of scan.attributes()) {
       if (this.timeUp()) return;
@@ -342,6 +344,7 @@ class Judge {
       this.judgeText(decoded.text, "attribute", map);
     }
 
+    this.at = -1;
     for (const u of urlsOf(text)) {
       if (this.timeUp()) return;
       this.at = u.from;

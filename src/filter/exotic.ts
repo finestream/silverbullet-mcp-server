@@ -104,7 +104,7 @@ export function findExotic(source: string, ctx: SyntaxContext | undefined, tree?
   }
 }
 
-function findExoticOrThrow(source: string, ctx: SyntaxContext | undefined, tree: Tree = parseMarkdown(source), tick: Tick = never): ExoticResult {
+function findExoticOrThrow(source: string, ctx: SyntaxContext | undefined, tree: Tree, tick: Tick = never): ExoticResult {
   const found: ExoticFinding[] = [];
   const lineOf = lineIndex(source);
   const add = (id: ExoticId, from: number, to: number) => {

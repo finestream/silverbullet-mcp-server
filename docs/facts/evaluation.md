@@ -13,7 +13,7 @@ Where SilverBullet evaluates a `${…}` directive, case by case, and the write f
 
 ## 2. Cases
 
-36 of the 127 cases run in the render or in the editor; the filter refuses every one of them. The 23 cases the filter accepts show as text, or show nothing, in both places.
+36 of the 134 cases run in the render or in the editor; the filter refuses every one of them. The 24 cases the filter accepts show as text, or show nothing, in both places.
 
 **The page itself**
 

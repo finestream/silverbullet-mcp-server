@@ -312,7 +312,9 @@ export function registerTools(server: McpServer, ctx: Context) {
         }
       }
       // A transclusion by position or line the page held before (an edit adds none): what it transcludes may be shown cut.
-      return { targets: [...targets], cuts: findExotic(content, {}).found.some((x) => x.id === "partial-transclusion") };
+      // A search that could not finish (a fault, caught in findExotic) counts as cutting: the safe direction, so the page's code is judged.
+      const ex = findExotic(content, {});
+      return { targets: [...targets], cuts: !ex.complete || ex.found.some((x) => x.id === "partial-transclusion") };
     }
     const code = verdict.findings.filter((v) => v.rule !== TRANSCLUSION_RULE);
     const transclusions = verdict.findings.filter((v) => v.rule === TRANSCLUSION_RULE);
