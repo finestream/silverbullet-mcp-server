@@ -63,6 +63,27 @@ test("fault: a stack overflow in a check is a refusal as too-complex, with the r
   assert.ok(shown.findings.some((f) => f.rule === "too-complex"), JSON.stringify(shown.findings));
 });
 
+test("fault: a deeply nested directive is refused with the directive's line, so the scan's report names where to fix it", () => {
+  // A fault blocks rendering for the whole space (scope `space`); the report must name the page and
+  // the line a person must fix, not only the page. The deep directive sits on line 5.
+  const deep = "${" + "not ".repeat(5000) + "tostring(1)}";
+  const page = "top\n\npara\n\nx " + deep + " y\n";
+  assert.equal(page.slice(0, page.indexOf("${")).split("\n").length, 5, "the directive is on line 5");
+  const r = analyseShown(page, "Notes/Deep", allow, 2000, SPACE);
+  assert.ok(r.findings.length > 0, "the page is refused");
+  assert.ok(
+    r.findings.some((f) => f.line === 5),
+    `a refusing finding names the directive's line: ${JSON.stringify(r.findings.map((f) => [f.rule, f.line]))}`,
+  );
+  // The fault is attributed through judgePage's recordFault even when it is raised past checkExpression.
+  const overflow = { ...allow, allows: () => { throw new RangeError("Maximum call stack size exceeded"); }, allowsReference: () => { throw new RangeError("Maximum call stack size exceeded"); } } as unknown as Allowlist;
+  const reasons = judgePage(page, "Notes/Deep", overflow, { timeLimitMs: 2000 });
+  assert.ok(
+    reasons.reasons.some((x) => x.line === 5 && (x.id === "complex" || x.detail.startsWith("too-complex:"))),
+    `judgePage attributes the fault to line 5: ${JSON.stringify(reasons.reasons.map((x) => [x.id, x.line]))}`,
+  );
+});
+
 test("fault: any other fault in a check is a refusal too (an allowlist that throws stands for a bug)", () => {
   const broken = { ...allow, allows: () => { throw new TypeError("boom"); }, allowsReference: () => { throw new TypeError("boom"); } } as unknown as Allowlist;
   const page = "top\n\nx ${tostring(1)} y\n";

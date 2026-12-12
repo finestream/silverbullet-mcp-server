@@ -127,6 +127,31 @@ test("evasion: two pages whose values a third joins into a directive: each half 
   assert.deepEqual(accepted(joins.map(([label, d]) => [label, `top\n\n${d}\n`])), []);
 });
 
+test("evasion: a constant joined to a value in shown text, where the join could spell a directive, is refused; a benign join stands", () => {
+  // The join rule (join.ts): a constant that ends in `$` right before a value, or holds a `}` after one,
+  // could place the brace or dollar the value is missing; a cut value (string.sub, …) in a join could be
+  // a slice chosen to line up. The value here is the page's own name, which an agent may show on its own.
+  const V = "_CTX.currentPage.name";
+  const refused: Array<[string, string]> = [
+    ["constant ending in $ before a value", `\${"pre$" .. ${V}}`],
+    ["constant holding } after a value", `\${${V} .. "a}b"}`],
+    ["slice of the page's own name joined to a constant", `\${string.sub(${V}, 1, 1) .. "x"}`],
+    ["the same, a brace in the constant", `\${string.sub(${V}, 1, 1) .. "{x}"}`],
+    ["constants in parentheses, $ before a value", `\${("pre$") .. ${V}}`],
+    ["the whole join in parentheses", `\${("$" .. ${V} .. "}")}`],
+    ["a Lua long bracket whose first line break is dropped, then a value", `\${[[\n$]] .. ${V}}`],
+    ["the same, with a brace after the value", `\${[[\n$]] .. ${V} .. "}"}`],
+  ];
+  assert.deepEqual(accepted(refused.map(([label, d]) => [label, `top\n\ntext ${d} end\n`])), []);
+  // A constant joined to a value that cannot place a brace or dollar is shown text an agent may write.
+  const benign: Array<[string, string]> = [
+    ["a label before the page's name", `\${"Page: " .. ${V}}`],
+    ["the page's name before a label", `\${${V} .. " (page)"}`],
+    ["the page's name alone", `\${${V}}`],
+  ];
+  assert.deepEqual(benign.map(([label, d]) => [label, refusal(`top\n\ntext ${d} end\n`)]).filter(([, r]) => r !== null), []);
+});
+
 test("evasion: a link target, a hashtag or an anchor that decodes to a directive is refused", () => {
   const pages: Array<[string, string]> = [
     ["percent-encoded link target", `top\n\nsee [x](%24%7B${X}%7D) end\n`],

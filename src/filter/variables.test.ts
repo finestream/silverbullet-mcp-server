@@ -131,6 +131,14 @@ test("variables: a variable is never called, nor passed where a function or a wr
   refused("${local v = 1}\n\n${query[[from p = index.pages() order by p.name using v]]}\n", /passed where a function is required/);
   // A query that names its row like a variable: the filter would not tell them apart.
   refused("${local p = 1}\n\n${query[[from p = index.pages() select p.name]]}\n", /a query binds a row by the name of the page variable p/);
+  // A bare field reference that could fall back to a page variable of the same name: the filter cannot
+  // tell which SilverBullet shows, so it judges the page variable's value (substituted) wherever the name
+  // stands, in a query's select or where too. Substituting is at least as strict as either reading, so a
+  // variable whose value spells a directive is refused there, and a denied call in the value is refused.
+  refused('${name = "$" .. "{tostring(880000 + 1)}"}\n\n${query[[from p = index.tag "page" limit 1 select name]]}\n', /shown-text/);
+  refused('${name = space.readPage("CONFIG")}\n\n${query[[from p = index.tag "page" where p.x == name select p.name]]}\n', /page-variable: name/);
+  // The same name as a safe value stands, bare, inside the query.
+  accepted('${name = "ok"}\n\n${query[[from p = index.tag "page" limit 1 select name]]}\n');
 });
 
 test("variables: a definition stands in the page's text; in data, a name, a string or on a template page it is refused", () => {

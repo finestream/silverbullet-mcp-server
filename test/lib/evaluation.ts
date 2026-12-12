@@ -231,6 +231,18 @@ const rows: Row[] = [
   { id: "E231", group: "surfaces", name: "the tag page of a tag named in another page's text with `$` and `{…}` around it", n: 231, at: "tag:evaltag231", pages: ({ n }) => ({ A: `* i $#evaltag231{${probe(n)}} end\n` }), seen: ["none", "text"], filter: "refuse" },
   { id: "E232", group: "surfaces", name: "`widgets.subPages` of a page whose sub-page name holds a directive", n: 232, view: "C", pages: ({ n }) => ({ [`C/p ${P(n)}`]: "x\n", C: "${widgets.subPages()}\n" }), seen: ["none", "text"], filter: "refuse" },
   { id: "E233", group: "surfaces", name: "`widgets.tocHeaders` of a page whose heading reads `${…}` once the index cuts an anchor", n: 233, pages: ({ n }) => ({ A: `\${widgets.tocHeaders()}\n\n## h $$a{${probe(n)}} e\n\n## other\n` }), seen: ["text", "text"], filter: "refuse" },
+
+  // Data that becomes a directive only when decoded. SilverBullet shows each as text or nothing;
+  // the YAML-list attribute (E240) the filter accepts, as inert as E80 and E162.
+  { id: "E240", group: "decoded", name: "inline attribute whose value is a YAML list of `$` and `{…}`, shown by a query", n: 240, view: "B", pages: ({ n, dir }) => ({ A: `* i [k: ["$", "{${probe(n)}}"]] end\n`, B: q("item", `${dir}/A`, "k") + "\n" }), seen: ["text", "text"], filter: "accept" },
+  { id: "E241", group: "decoded", name: "attribute value is a YAML list whose one element decodes (\\x24) to a directive", n: 241, view: "B", pages: ({ n, dir }) => ({ A: `* i [k: ["\\x24{${probe(n)}}"]] end\n`, B: q("item", `${dir}/A`, "k") + "\n" }), seen: ["text", "text"], filter: "refuse" },
+  { id: "E242", group: "decoded", name: "a data-block value holding a backtick, shown inside a code span the viewer builds around a query", n: 242, view: "B", pages: ({ n, dir }) => ({ A: "```data\ndv: \"\\u0060}\\u0060 " + P(n) + "\"\n```\n", B: "x `pre " + q("data", `${dir}/A`, "dv") + " post` y\n" }), seen: ["none", "none"], filter: "refuse" },
+  { id: "E243", group: "decoded", name: "a data-block value that closes a code span the viewer opened before a query of it", n: 243, view: "B", pages: ({ n, dir }) => ({ A: "```data\ndv: \"}\\u0060 " + P(n) + "\"\n```\n", B: "x `pre " + q("data", `${dir}/A`, "dv") + "\n" }), seen: ["text", "text"], filter: "refuse" },
+
+  // A directive in data whose expression itself reads data (a query or index lookup): shown as text, refused by the filter (data-reads)
+  { id: "E250", group: "datareads", name: "frontmatter directive that runs a query, shown by a query", n: 250, view: "B", pages: ({ n, dir }) => ({ A: `---\nk: "\${query[[from p = index.tag \\"page\\" limit 1 select ${probe(n)}]]}"\n---\nbody\n`, B: qPage(`${dir}/A`, "k") + "\n" }), seen: ["text", "text"], filter: "refuse" },
+  { id: "E251", group: "datareads", name: "data-block directive that reads the index, shown by a query", n: 251, view: "B", pages: ({ n, dir }) => ({ A: "```data\ndv: \"${index.tag(\\\"page\\\") ~= nil and " + probe(n) + " or \\\"\\\"}\"\n```\n", B: q("data", `${dir}/A`, "dv") + "\n" }), seen: ["text", "text"], filter: "refuse" },
+  { id: "E252", group: "datareads", name: "frontmatter directive reading data, shown by `_CTX` on its own page", n: 252, pages: ({ n }) => ({ A: `---\nk: "\${query[[from p = index.tag \\"page\\" limit 1 select ${probe(n)}]]}"\n---\nbody \${_CTX.currentPage.k}\n` }), seen: ["text", "text"], filter: "refuse" },
 ];
 
 export const EVAL_CASES: EvalCase[] = rows.map((r) => {

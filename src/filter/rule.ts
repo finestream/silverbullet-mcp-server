@@ -155,7 +155,9 @@ export function judgePage(source: string, page: string, allow: Allowlist, option
   try {
     judge.run();
   } catch (e) {
-    judge.reasons.push({ id: "complex", page, line: 0, from: 0, to: Math.min(source.length, 2), detail: faultDetail(e) });
+    // The fault is attributed to the directive (or other construct) being judged when it was raised, so
+    // that the scan's report names the line a person must fix; a fault before any construct is line 0.
+    judge.recordFault(e);
   }
   return {
     page,
@@ -172,7 +174,7 @@ export function judgeName(name: string, allow: Allowlist, options: RuleOptions):
   try {
     judge.judgeNameOnly();
   } catch (e) {
-    judge.reasons.push({ id: "complex", page: name, line: 0, from: 0, to: 0, detail: faultDetail(e) });
+    judge.recordFault(e);
   }
   return judge.reasons;
 }
@@ -192,6 +194,8 @@ class Judge {
   private readonly vars: PageVariables | undefined;
   /** The names something defines in the space (variables.ts); null when they are not known. */
   private readonly defined: DefinedNames | null;
+  /** The text position of the construct being judged, so that a fault can be attributed to its line; -1 before any. */
+  private at = -1;
 
   constructor(source: string, page: string, allow: Allowlist, deadline: Deadline, vars?: PageVariables, libraryRoots?: readonly string[] | null) {
     this.page = page;
@@ -235,6 +239,12 @@ class Judge {
     if (!this.deadline.check()) return false;
     this.push({ id: "time", detail: "the check did not end within the time limit" }, -1, -1);
     return true;
+  }
+
+  /** Records a fault (a stack overflow or other throw) as `complex`, at the line of the construct being judged when it was raised. */
+  recordFault(e: unknown) {
+    const from = this.at < 0 ? -1 : this.toSource(this.at);
+    this.push({ id: "complex", detail: faultDetail(e) }, from, from < 0 ? -1 : from + 2);
   }
 
   judgeNameOnly() {
@@ -286,6 +296,7 @@ class Judge {
     for (let pos = text.indexOf("${"); pos !== -1; pos = text.indexOf("${", pos + 2)) {
       if (this.timeUp()) return;
       if (inYaml(pos)) continue;
+      this.at = pos;
       const where = whereOf(pos);
       const judged = this.judgeDirective(text, pos, where);
       const from = this.toSource(pos);
@@ -306,6 +317,7 @@ class Judge {
     // Baked sections: their expression is re-evaluated by a person's command.
     for (const m of text.matchAll(BAKED_OPEN)) {
       if (this.timeUp()) return;
+      this.at = m.index!;
       // Re-evaluated by a command, not as part of the page: the page's variables do not reach it.
       for (const f of this.judgeBody(m[1], "text", true, false)) this.push(f, this.toSource(m.index!), this.toSource(m.index! + m[0].length));
     }
@@ -313,6 +325,7 @@ class Judge {
     // Data: the frontmatter and the data blocks, decoded as YAML scalars are decoded.
     for (const y of yaml) {
       if (this.timeUp()) return;
+      this.at = y.from;
       const decoded = decodeYaml(text.slice(y.from, y.to));
       const map: Mapped = (p) => this.toSource(y.from + decoded.map[Math.min(p, decoded.map.length - 1)]);
       for (const at of [...decoded.aliases, ...decoded.tags].sort((x, y) => x - y)) this.push({ id: "yaml-plain", detail: "not a plain scalar" }, map(at), map(at) + 1);
@@ -323,6 +336,7 @@ class Judge {
     const scan = new IndexScan(text, () => this.timeUp());
     for (const a of scan.attributes()) {
       if (this.timeUp()) return;
+      this.at = a.from;
       const decoded = decodeYaml(a.value);
       const map: Mapped = (p) => this.toSource(a.from + decoded.map[Math.min(p, decoded.map.length - 1)]);
       this.judgeText(decoded.text, "attribute", map);
@@ -330,6 +344,7 @@ class Judge {
 
     for (const u of urlsOf(text)) {
       if (this.timeUp()) return;
+      this.at = u.from;
       let decoded: string;
       try {
         decoded = decodeURIComponent(u.url);
@@ -340,6 +355,7 @@ class Judge {
       this.judgeText(decoded, "url", () => this.toSource(u.from));
     }
 
+    this.at = -1;
     // Text is judged in every form SilverBullet indexes.
     for (const j of scan.joins()) {
       if (this.timeUp()) return;
