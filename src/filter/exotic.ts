@@ -13,7 +13,7 @@
 // limit (`tick`).
 
 import type { Tree } from "@lezer/common";
-import { findTransclusions, scanDirective, lineIndex, type Budget } from "./filter.ts";
+import { faultDetail, findTransclusions, scanDirective, lineIndex, type Budget } from "./filter.ts";
 import { fenceLanguages, parseMarkdown, sbFrontmatter } from "./markdown.ts";
 import { IndexScan } from "./rule.ts";
 import type { CustomSyntax } from "./syntax.ts";
@@ -95,7 +95,16 @@ const ENCODED = /%(?:24|7b|7d)|&(?:#0*36|#x0*24|dollar|#0*123|#x0*7b|lbrace|lcub
  * The constructs on a page. `ctx`: the space's code widgets and custom syntax; without them, code
  * cannot be taken for code (`unknown`). `tree`: the page's tree (markdown.ts) when the caller has it.
  */
-export function findExotic(source: string, ctx: SyntaxContext | undefined, tree: Tree = parseMarkdown(source), tick: Tick = never): ExoticResult {
+/** Never throws: a page it cannot follow to its end is not searched completely, which refuses it (shown.ts). */
+export function findExotic(source: string, ctx: SyntaxContext | undefined, tree?: Tree, tick: Tick = never): ExoticResult {
+  try {
+    return findExoticOrThrow(source, ctx, tree ?? parseMarkdown(source), tick);
+  } catch (e) {
+    return { found: [], unknown: faultDetail(e), complete: false };
+  }
+}
+
+function findExoticOrThrow(source: string, ctx: SyntaxContext | undefined, tree: Tree, tick: Tick = never): ExoticResult {
   const found: ExoticFinding[] = [];
   const lineOf = lineIndex(source);
   const add = (id: ExoticId, from: number, to: number) => {

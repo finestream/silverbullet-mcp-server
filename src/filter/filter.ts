@@ -354,7 +354,12 @@ export type Analysis = {
 };
 
 export function checkPage(source: string, allow: Allowlist, transclusion?: TransclusionCheck): Verdict {
-  return verdictOf(source, analysePage(source, allow), transclusion);
+  const analysis = analysePage(source, allow);
+  try {
+    return verdictOf(source, analysis, transclusion);
+  } catch (e) {
+    return { ok: false, violations: [...analysis.violations, { rule: TOO_COMPLEX, detail: faultDetail(e), line: 0, from: 0, to: Math.min(source.length, 2) }], directives: analysis.directives };
+  }
 }
 
 /** The verdict from an analysis: its code violations, plus one per transclusion whose target the reader may not read. */
@@ -391,7 +396,25 @@ export function verdictOf(source: string, analysis: Analysis, transclusion?: Tra
  * definition is refused as the expression that does not parse it is. `tree`: the page's Markdown
  * tree when the caller has parsed it already (shown.ts), so that it is parsed once.
  */
-export function analysePage(source: string, allow: Allowlist, vars?: PageVariables, tree: Tree = parseMarkdown(source)): Analysis {
+/** The rule of a page or an expression the filter could not follow to its end (nested too deeply for the stack, or a fault): refused, never thrown. */
+export const TOO_COMPLEX = "too-complex";
+/** Why a check that threw is refused: the message names the fault, not the page. */
+export const faultDetail = (e: unknown) => `the filter could not check it to the end (${e instanceof RangeError ? "nested too deeply" : e instanceof Error ? e.name : "fault"}): undecidable, so refused`;
+
+/**
+ * The parse and the code rules of a page. Never throws: a page the walk cannot follow to its end (a
+ * stack overflow on deep nesting, or any other fault) is refused as a whole, so that no caller can
+ * take a throw for an acceptance.
+ */
+export function analysePage(source: string, allow: Allowlist, vars?: PageVariables, tree?: Tree): Analysis {
+  try {
+    return analysePageOrThrow(source, allow, vars, tree ?? parseMarkdown(source));
+  } catch (e) {
+    return { violations: [{ rule: TOO_COMPLEX, detail: faultDetail(e), line: 0, from: 0, to: Math.min(source.length, 2) }], directives: 0, transclusions: [] };
+  }
+}
+
+function analysePageOrThrow(source: string, allow: Allowlist, vars: PageVariables | undefined, tree: Tree): Analysis {
   const violations: Violation[] = [];
   const lineOf = lineIndex(source);
   const codeRanges: [number, number][] = [];
@@ -502,6 +525,14 @@ type Scope = {
 
 /** Checks one directive body with SilverBullet's Lua parser; returns the reasons found, without duplicates. */
 export function checkExpression(body: string, allow: Allowlist): Reason[] {
+  try {
+    return checkExpressionOrThrow(body, allow);
+  } catch (e) {
+    return [{ rule: TOO_COMPLEX, detail: faultDetail(e) }];
+  }
+}
+
+function checkExpressionOrThrow(body: string, allow: Allowlist): Reason[] {
   const reasons: Reason[] = [];
   const seen = new Set<string>();
   const src = `_(${body})`;

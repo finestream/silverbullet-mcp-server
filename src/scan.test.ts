@@ -439,3 +439,19 @@ test("scan: the code of a page another page transcludes by position or line is j
   cut.state.dropFindings("s", "B", undefined, ["A.md"], false);
   assert.deepEqual(cut.state.variableContext("s").cutPages, []);
 });
+
+test("scan: a deeply nested page refused with scope space has the report name the page and the directive's line", async () => {
+  // A fault (too-complex), or any refusal in a data block, blocks rendering for the whole space (scope
+  // space); the report must point a person at the line to fix, not only the page (docs/facts/evaluation.md,
+  // section 4; docs/security.md, section 7). A denied call inside deep nesting is refused whether or not
+  // the nesting overflows the check's stack (which varies by host and worker), so the line is stable.
+  const deep = "${" + "not ".repeat(5000) + "os.time()}";
+  const page = "```data\nk: \"" + deep + "\"\n```\n"; // the directive is on line 2
+  const r = await scan("3.0.0", { "Deep.md": page, "CONFIG.md": BLOCK, ...ESCAPE });
+  const finding = r.s.findings.find((f) => f.page === "Deep");
+  assert.ok(finding, `Deep is refused: ${JSON.stringify(r.s.findings.map((f) => f.page))}`);
+  assert.equal(finding!.scope, "space", "it blocks rendering in the whole space");
+  assert.equal(finding!.line, 2, `the finding names the directive's line: ${JSON.stringify(r.s.findings)}`);
+  // The report's Findings table carries the page and the line so a person can find it.
+  assert.match(r.report, /\| \[\[Deep\]\] \| 2 \|/);
+});

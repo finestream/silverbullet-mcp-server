@@ -161,6 +161,38 @@ test("left out: a range is widened to every directive it touches, in code too", 
   for (const page of [span, fence]) assert.deepEqual(findings(show(page)), [], show(page));
 });
 
+test("left out: a refused expression beside an allowed one is removed and the allowed one is kept, with nothing runnable left between them", () => {
+  // Built to leave something runnable after the redaction: a refused directive next to an allowed one,
+  // nested inside an allowed call, at the edge of a code span, and across table cells. The redaction
+  // (what render-note hands the expansion) must hold nothing the filter would refuse; tools.ts checks
+  // it again and refuses the render if anything survives, so this is the guarantee that keeps renders working.
+  const ALLOWED = String.raw`${"ok"}`;
+  const leftOutRanges = (source: string, escaped: boolean) =>
+    analyseShown(source, "Notes/Page", allow, LIMIT, SPACE).findings
+      .filter((f) => f.scope === "page" || (escaped && f.scope === "index"))
+      .map((f) => ({ from: f.from, to: f.to }));
+  const cases: Array<{ page: string; escaped?: boolean }> = [
+    { page: `Intro.\n\nx ${REFUSED}${ALLOWED} y\n` }, // adjacent: both refused (a join across the expansion), both left out
+    { page: `Intro.\n\nx ${ALLOWED}${REFUSED} y\n` },
+    { page: `Intro.\n\nx ${ALLOWED} and ${REFUSED} and ${ALLOWED} y\n` }, // separated: the allowed ones stand
+    { page: `Intro.\n\nnested: \${string.format("%s", space.writePage("O", "t"))} and ${ALLOWED}\n` },
+    { page: `Intro.\n\nedge of a code span: \`${REFUSED}\`${ALLOWED} y\n` },
+    { page: `Intro.\n\n| a | b |\n|---|---|\n| ${REFUSED} | ${ALLOWED} |\n`, escaped: true },
+  ];
+  for (const { page, escaped = false } of cases) {
+    const ranges = leftOutRanges(page, escaped);
+    assert.ok(ranges.length > 0, `a refused expression is left out: ${page}`);
+    const out = showAsText(page, ranges);
+    // The one invariant that matters: the filter and the rule accept what the expansion is handed.
+    assert.deepEqual(findings(out), [], `${page} -> ${out}`);
+    assert.ok(out.includes(WITHHELD), out);
+  }
+  // Where an allowed directive is separated from the refused one, it is kept (the redaction is not a blanket wipe).
+  const separated = `Intro.\n\nx ${ALLOWED} and ${REFUSED} and ${ALLOWED} y\n`;
+  const keptOut = showAsText(separated, leftOutRanges(separated, false));
+  assert.equal(keptOut.split(ALLOWED).length - 1, 2, `both allowed directives are kept: ${keptOut}`);
+});
+
 test("left out: whatever the scope of the findings, it leaves nothing the filter refuses and no transclusion the page did not have outside the ranges", () => {
   const pages = [
     `Intro.\n\nIntro ${REFUSED} end ![[Q]]\n`,
