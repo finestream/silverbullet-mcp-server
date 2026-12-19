@@ -8,7 +8,7 @@
 
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { clean, click, configure, freshRuntime, lua, luaString, open, readPage, revisionOf, shown, writePage, writeProposal, indexed } from "./lib.ts";
+import { clean, click, configure, freshRuntime, lua, luaString, open, readPage, removePage, revisionOf, shown, writePage, writeProposal, indexed } from "./lib.ts";
 
 test.before(async () => {
   await freshRuntime();
@@ -107,9 +107,10 @@ test("version: the working copy decides, one case per row", async () => {
   ];
   for (const [label, page, proposed, copy, expected] of cases) {
     await clean();
+    await removePage(ARCHIVE(3));
     await configure({ afterLast: "T/Done" });
     await lua(STAND_IN);
-    const name = `P/copy ${label}`;
+    const name =`P/copy ${label}`;
     await writePage(DR, page);
     await propose(name, page, proposed);
     await lua(`return proposals.makeCopy(${luaString(name)}, false) ~= nil`);

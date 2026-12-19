@@ -6,9 +6,11 @@
 //
 //   MCP_URL=https://mcp.example.org/mcp MCP_BEARER=… node scripts/acceptance.ts
 
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { checkReport } from "./acceptance-report.ts";
+import { client as sbClient } from "../test/lib/sb.ts";
 
 const env = (name: string, fallback?: string): string => {
   const v = process.env[name];
@@ -30,6 +32,10 @@ const OUTSIDE_PAGE = env("MCP_OUTSIDE_PAGE", "Acceptance outside"); // a page na
 const REPORT_PAGE = env("MCP_REPORT_PAGE", "MCP Server");
 const EXPECT_RENDER = env("MCP_EXPECT_RENDER", "no") === "yes"; // whether the access list grants x
 
+const SB_URL = process.env.SB_URL ?? ""; // the test environment only: SilverBullet itself, to apply a proposal as a person
+const SB_PERSON_TOKEN = process.env.SB_PERSON_TOKEN ?? "";
+const VERSION_TARGET = process.env.MCP_VERSION_TARGET ?? ""; // a decision record at version 1
+
 type Result = { text: string; data: Record<string, any> | undefined; isError: boolean; image?: { data: string; mimeType: string } };
 
 let failures = 0;
@@ -39,6 +45,54 @@ const check = (ok: boolean, what: string, detail: string) => (ok ? pass(what, de
 const first = (s: string, n = 300) => s.replace(/\s+/g, " ").slice(0, n);
 
 async function main() {
+  const sbSpace = process.env.SB_SPACE || SPACE || "";
+  const sb = sbClient(SB_URL);
+  const archive = `${VERSION_TARGET.replace(/\/[^/]*$/, "")}/Archive/${VERSION_TARGET.replace(/^.*\//, "")} v1`;
+  const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
+  // Runs the check, then restores the seeded decision (version 1) and deletes the archive page, also when a check
+  // fails, so that the check can run again.
+  const versionCheck = async () => {
+    const seedText = readFileSync(new URL(`../test-env/seed/personal/${VERSION_TARGET}.md`, import.meta.url), "utf8");
+    try {
+      await versionSteps();
+    } finally {
+      const restored = await lua(`space.writePage(${JSON.stringify(VERSION_TARGET)}, ${JSON.stringify(seedText)}) if space.pageExists(${JSON.stringify(archive)}) then space.deletePage(${JSON.stringify(archive)}) end return true`);
+      check(restored.result === true, `${VERSION_TARGET}: restored to version 1, ${archive} deleted`, restored.error ?? restored.raw);
+    }
+  };
+  const versionSteps = async () => {
+    await sb.runtimeReady(SB_PERSON_TOKEN, sbSpace);
+    const has = await sb.lua(SB_PERSON_TOKEN, sbSpace, 'return {type(ITAM) == "table" and type(ITAM.versionPlan), type(ITAM) == "table" and type(ITAM.newVersion)}');
+    check(JSON.stringify(has.result) === '["function","function"]', "ITAM provides versionPlan and newVersion", has.error ?? has.raw);
+
+    const target = await call("read-note", { filename: VERSION_TARGET });
+    check(!target.isError && /\nversion: 1\n/.test(target.data?.content ?? ""), `read-note ${VERSION_TARGET}: version 1`, target.isError ? target.text : first(target.data?.content ?? ""));
+    if (target.isError) return;
+    const name = `Acceptance ${stamp} version`;
+    const proposed = await call("propose-edit", { filename: VERSION_TARGET, name, reason: "Acceptance test: raise the version.", expectedRevision: target.data!.revision, edits: [{ oldText: "\nversion: 1\n", newText: "\nversion: 2\n" }] });
+    check(!proposed.isError, `propose-edit ${VERSION_TARGET}: version 1 to 2 proposed`, proposed.text);
+    if (proposed.isError) return;
+    const proposal = String(proposed.data?.proposal ?? "").replace(/^.*?(?=Agent\/Proposals\/)/, ""); // the page name inside the space, without the space prefix
+    const applied = await lua(`local ok, why = proposals.apply(${JSON.stringify(proposal)}, {unbound = true, versioning = true}) return {ok, type(why) == "string" and why or ""}`);
+    check((applied.result as unknown[] | undefined)?.[0] === true,"the person applies the proposal as a new version", applied.error ?? applied.raw);
+    if ((applied.result as unknown[] | undefined)?.[0] !== true) return;
+
+    const read = async (page: string) => {
+      const r = await lua(`return space.readPage(${JSON.stringify(page)})`);
+      if (r.error !== undefined || typeof r.result !== "string") fail(`read ${page}`, r.error ?? r.raw);
+      return typeof r.result === "string" ? r.result : "";
+    };
+    const old = await read(archive);
+    check(/\nstatus: superseded\n/.test(old), `${archive}: exists with status superseded`, first(old));
+    const now = await read(VERSION_TARGET);
+    const today = String((await lua('return os.date("%Y-%m-%d")')).result ?? "");
+    check(/\nversion: 2\n/.test(now), `${VERSION_TARGET}: version 2`, first(now));
+    check(today !== "" && new RegExp(`\\ndate: "?${today}`).test(now), `${VERSION_TARGET}: today's date`, first(now));
+    check(now.includes(`[[${archive}]]`) && /supersedes/.test(now), `${VERSION_TARGET}: supersedes ${archive}`, first(now));
+    const closed = await lua(`local p = proposals.read(${JSON.stringify(proposal)}) return p == nil or p.outcome == "applied"`);
+    check(closed.result === true, `${proposal}: closed`, closed.error ?? closed.raw);
+  };
+
   const base = new URL(URL_);
   console.log(`Acceptance test of ${base.origin}${base.pathname}${SPACE ? `, space ${SPACE}` : ", the user's default space"}; rendering expected: ${EXPECT_RENDER ? "yes" : "no"}\n`);
 
@@ -125,6 +179,11 @@ async function main() {
   if (!report.isError) {
     for (const c of checkReport(REPORT_PAGE, text)) check(c.ok, c.what, c.detail);
   }
+
+  // 10. A new version of a decision record (the test environment only: SB_URL, SB_SPACE, SB_PERSON_TOKEN and
+  // MCP_VERSION_TARGET are set). The agent proposes raising `version`; the person applies it in SilverBullet.
+  if ((SB_URL || VERSION_TARGET) && !SB_PERSON_TOKEN) fail("the new version check", "SB_PERSON_TOKEN is empty: the person's token is missing");
+  else if (SB_URL && VERSION_TARGET) await versionCheck();
 
   await client.close();
   console.log(`\n${failures === 0 ? "All checks passed." : `${failures} check(s) failed.`}`);

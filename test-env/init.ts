@@ -64,6 +64,7 @@ export function configPage(): string {
 
 \`\`\`space-lua
 config.set("labTest.denied", "${DENIED_TEXT}")
+config.set("proposals", { proposalPrefix = "Agent/Proposals/" })
 ${SHIPPED_TRANSFORM}
 \`\`\`
 `;
@@ -149,7 +150,7 @@ export async function bootstrap() {
   // One token per user, kept in /state while SilverBullet accepts it: `compose run` starts this init again,
   // and a new token would cut off the server in the middle of a test.
   const tokens: Record<string, string> = {};
-  for (const user of ["admin", "Cloude", "claude-code", "silverbullet-mcp"]) {
+  for (const user of ["admin", "Cloude", "claude-code", "silverbullet-mcp", "test-person"]) {
     const file = join(STATE, `token-${user}`);
     const stored = existsSync(file) ? readFileSync(file, "utf8").trim() : "";
     if (stored && (await sb.config(stored, SPACE)).status === 200) {
