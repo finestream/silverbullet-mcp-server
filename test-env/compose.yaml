@@ -23,7 +23,8 @@
 name: silverbullet-mcp-test
 
 # Pulled at the release under test; `--build` builds it from a working copy
-# instead. LIBRARIES_REF lives here only: CI reads it from this file for the
+# instead. LIBRARIES_REF (the commit tagged itam-v0.11.0-rc.1, the ITAM 0.11.0
+# release candidate) lives here only: CI reads it from this file for the
 # published image.
 x-tools: &tools
   image: ghcr.io/finestream/silverbullet-mcp-server-test-tools:${MCP_VERSION:-set-MCP_VERSION-to-the-release-under-test}
@@ -31,7 +32,7 @@ x-tools: &tools
     context: ..
     dockerfile: test-env/Dockerfile
     args:
-      LIBRARIES_REF: ${LIBRARIES_REF:-69c03c1c6c37eae1018c79da146c9c1a258e01ad}
+      LIBRARIES_REF: ${LIBRARIES_REF:-efff8e02fba16c51e6d9a5e725fd4187913bb1d5}
   networks:
     - default
 
@@ -133,9 +134,13 @@ services:
       MCP_DENIED_TEXT: LAB-DENIED-4711
       MCP_REPORT_PAGE: Space/MCP Server
       MCP_EXPECT_RENDER: ${MCP_EXPECT_RENDER:-yes}
+      # The version check applies a proposal as test-person, in SilverBullet's runtime.
+      SB_URL: http://silverbullet:3000
+      SB_SPACE: personal
+      MCP_VERSION_TARGET: Context/Decision/Example decision
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - MCP_BEARER="$$(cat /state/bearer-claude-code)" exec node scripts/acceptance.ts
+      - MCP_BEARER="$$(cat /state/bearer-claude-code)" SB_PERSON_TOKEN="$$(cat /state/token-test-person)" exec node scripts/acceptance.ts
     volumes:
       - state:/state:ro
 

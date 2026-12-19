@@ -9,6 +9,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { checkReport } from "./acceptance-report.ts";
+import { client as sbClient } from "../test/lib/sb.ts";
 
 const env = (name: string, fallback?: string): string => {
   const v = process.env[name];
@@ -30,7 +31,11 @@ const OUTSIDE_PAGE = env("MCP_OUTSIDE_PAGE", "Acceptance outside"); // a page na
 const REPORT_PAGE = env("MCP_REPORT_PAGE", "MCP Server");
 const EXPECT_RENDER = env("MCP_EXPECT_RENDER", "no") === "yes"; // whether the access list grants x
 
-type Result = { text: string; data: Record<string, any> | undefined; isError: boolean; image?: { data: string; mimeType: string } };
+const SB_URL = process.env.SB_URL ?? ""; // the test environment only: SilverBullet itself, to apply a proposal as a person
+const SB_PERSON_TOKEN = process.env.SB_PERSON_TOKEN ?? "";
+const VERSION_TARGET = process.env.MCP_VERSION_TARGET ?? ""; // a decision record at version 1
+
+type Result ={ text: string; data: Record<string, any> | undefined; isError: boolean; image?: { data: string; mimeType: string } };
 
 let failures = 0;
 const pass = (what: string, detail = "") => console.log(`PASS  ${what}${detail ? `  (${detail})` : ""}`);
@@ -39,6 +44,38 @@ const check = (ok: boolean, what: string, detail: string) => (ok ? pass(what, de
 const first = (s: string, n = 300) => s.replace(/\s+/g, " ").slice(0, n);
 
 async function main() {
+  const versionCheck = async () => {
+    const sbSpace = process.env.SB_SPACE || space;
+    const sb = sbClient(SB_URL);
+    const archive = `${VERSION_TARGET.replace(/\/[^/]*$/, "")}/Archive/${VERSION_TARGET.replace(/^.*\//, "")} v1`;
+    await sb.runtimeReady(SB_PERSON_TOKEN, sbSpace);
+    const has = await sb.lua(SB_PERSON_TOKEN, sbSpace, 'return {type(ITAM) == "table" and type(ITAM.versionPlan), type(ITAM) == "table" and type(ITAM.newVersion)}');
+    check(JSON.stringify(has.result) === '["function","function"]', "ITAM provides versionPlan and newVersion", has.error ?? has.raw);
+
+    const target = await call("read-note", { filename: VERSION_TARGET });
+    check(!target.isError && /\nversion: 1\n/.test(target.data?.content ?? ""), `read-note ${VERSION_TARGET}: version 1`, target.isError ? target.text : first(target.data?.content ?? ""));
+    if (target.isError) return;
+    const name = `Acceptance ${stamp} version`;
+    const proposed = await call("propose-edit", { filename: VERSION_TARGET, name, reason: "Acceptance test: raise the version.", expectedRevision: target.data!.revision, edits: [{ oldText: "\nversion: 1\n", newText: "\nversion: 2\n" }] });
+    check(!proposed.isError, `propose-edit ${VERSION_TARGET}: version 1 to 2 proposed`, proposed.text);
+    if (proposed.isError) return;
+    const proposal = String(proposed.data?.proposal ?? "");
+    const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
+    const applied = await lua(`local ok, why = proposals.apply(${JSON.stringify(proposal)}, {unbound = true, versioning = true}) return {ok, type(why) == "string" and why or ""}`);
+    check((applied.result as unknown[] | undefined)?.[0] === true,"the person applies the proposal as a new version", applied.error ?? applied.raw);
+
+    const read = async (page: string) => (await lua(`return space.readPage(${JSON.stringify(page)})`)).result as string | undefined ?? "";
+    const old = await read(archive);
+    check(/\nstatus: superseded\n/.test(old), `${archive}: exists with status superseded`, first(old));
+    const now = await read(VERSION_TARGET);
+    const today = new Date().toISOString().slice(0, 10);
+    check(/\nversion: 2\n/.test(now), `${VERSION_TARGET}: version 2`, first(now));
+    check(new RegExp(`\\ndate: "?${today}`).test(now) || now.includes(today), `${VERSION_TARGET}: today's date`, first(now));
+    check(now.includes(`[[${archive}]]`) && /supersedes/.test(now), `${VERSION_TARGET}: supersedes ${archive}`, first(now));
+    const closed = await lua(`return proposals.read(${JSON.stringify(proposal)}).outcome`);
+    check(closed.result === "applied", `${proposal}: closed`, closed.error ?? closed.raw);
+  };
+
   const base = new URL(URL_);
   console.log(`Acceptance test of ${base.origin}${base.pathname}${SPACE ? `, space ${SPACE}` : ", the user's default space"}; rendering expected: ${EXPECT_RENDER ? "yes" : "no"}\n`);
 
@@ -125,6 +162,10 @@ async function main() {
   if (!report.isError) {
     for (const c of checkReport(REPORT_PAGE, text)) check(c.ok, c.what, c.detail);
   }
+
+  // 10. A new version of a decision record (the test environment only: SB_URL, SB_SPACE, SB_PERSON_TOKEN and
+  // MCP_VERSION_TARGET are set). The agent proposes raising `version`; the person applies it in SilverBullet.
+  if (SB_URL && SB_PERSON_TOKEN && VERSION_TARGET) await versionCheck();
 
   await client.close();
   console.log(`\n${failures === 0 ? "All checks passed." : `${failures} check(s) failed.`}`);
