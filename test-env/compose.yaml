@@ -140,7 +140,7 @@ services:
       MCP_VERSION_TARGET: Context/Decision/Example decision
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - MCP_BEARER="$$(cat /state/bearer-claude-code)" SB_PERSON_TOKEN="$$(cat /state/token-test-person)" exec node scripts/acceptance.ts
+      - set -e; MCP_BEARER="$$(cat /state/bearer-claude-code)"; SB_PERSON_TOKEN="$$(cat /state/token-test-person)"; export MCP_BEARER SB_PERSON_TOKEN; exec node scripts/acceptance.ts
     volumes:
       - state:/state:ro
 

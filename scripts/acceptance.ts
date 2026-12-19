@@ -6,6 +6,7 @@
 //
 //   MCP_URL=https://mcp.example.org/mcp MCP_BEARER=… node scripts/acceptance.ts
 
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { checkReport } from "./acceptance-report.ts";
@@ -44,10 +45,22 @@ const check = (ok: boolean, what: string, detail: string) => (ok ? pass(what, de
 const first = (s: string, n = 300) => s.replace(/\s+/g, " ").slice(0, n);
 
 async function main() {
+  const sbSpace = process.env.SB_SPACE || SPACE || "";
+  const sb = sbClient(SB_URL);
+  const archive = `${VERSION_TARGET.replace(/\/[^/]*$/, "")}/Archive/${VERSION_TARGET.replace(/^.*\//, "")} v1`;
+  const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
+  // Runs the check, then restores the seeded decision (version 1) and deletes the archive page, also when a check
+  // fails, so that the check can run again.
   const versionCheck = async () => {
-    const sbSpace = process.env.SB_SPACE || space;
-    const sb = sbClient(SB_URL);
-    const archive = `${VERSION_TARGET.replace(/\/[^/]*$/, "")}/Archive/${VERSION_TARGET.replace(/^.*\//, "")} v1`;
+    const seedText = readFileSync(new URL(`../test-env/seed/personal/${VERSION_TARGET}.md`, import.meta.url), "utf8");
+    try {
+      await versionSteps();
+    } finally {
+      const restored = await lua(`space.writePage(${JSON.stringify(VERSION_TARGET)}, ${JSON.stringify(seedText)}) if space.pageExists(${JSON.stringify(archive)}) then space.deletePage(${JSON.stringify(archive)}) end return true`);
+      check(restored.result === true, `${VERSION_TARGET}: restored to version 1, ${archive} deleted`, restored.error ?? restored.raw);
+    }
+  };
+  const versionSteps = async () => {
     await sb.runtimeReady(SB_PERSON_TOKEN, sbSpace);
     const has = await sb.lua(SB_PERSON_TOKEN, sbSpace, 'return {type(ITAM) == "table" and type(ITAM.versionPlan), type(ITAM) == "table" and type(ITAM.newVersion)}');
     check(JSON.stringify(has.result) === '["function","function"]', "ITAM provides versionPlan and newVersion", has.error ?? has.raw);
@@ -60,11 +73,15 @@ async function main() {
     check(!proposed.isError, `propose-edit ${VERSION_TARGET}: version 1 to 2 proposed`, proposed.text);
     if (proposed.isError) return;
     const proposal = String(proposed.data?.proposal ?? "").replace(/^.*?(?=Agent\/Proposals\/)/, ""); // the page name inside the space, without the space prefix
-    const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
     const applied = await lua(`local ok, why = proposals.apply(${JSON.stringify(proposal)}, {unbound = true, versioning = true}) return {ok, type(why) == "string" and why or ""}`);
     check((applied.result as unknown[] | undefined)?.[0] === true,"the person applies the proposal as a new version", applied.error ?? applied.raw);
+    if ((applied.result as unknown[] | undefined)?.[0] !== true) return;
 
-    const read = async (page: string) => (await lua(`return space.readPage(${JSON.stringify(page)})`)).result as string | undefined ?? "";
+    const read = async (page: string) => {
+      const r = await lua(`return space.readPage(${JSON.stringify(page)})`);
+      if (r.error !== undefined || typeof r.result !== "string") fail(`read ${page}`, r.error ?? r.raw);
+      return typeof r.result === "string" ? r.result : "";
+    };
     const old = await read(archive);
     check(/\nstatus: superseded\n/.test(old), `${archive}: exists with status superseded`, first(old));
     const now = await read(VERSION_TARGET);
@@ -165,7 +182,8 @@ async function main() {
 
   // 10. A new version of a decision record (the test environment only: SB_URL, SB_SPACE, SB_PERSON_TOKEN and
   // MCP_VERSION_TARGET are set). The agent proposes raising `version`; the person applies it in SilverBullet.
-  if (SB_URL && SB_PERSON_TOKEN && VERSION_TARGET) await versionCheck();
+  if ((SB_URL || VERSION_TARGET) && !SB_PERSON_TOKEN) fail("the new version check", "SB_PERSON_TOKEN is empty: the person's token is missing");
+  else if (SB_URL && VERSION_TARGET) await versionCheck();
 
   await client.close();
   console.log(`\n${failures === 0 ? "All checks passed." : `${failures} check(s) failed.`}`);
