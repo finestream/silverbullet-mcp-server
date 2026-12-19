@@ -65,6 +65,7 @@ export function configPage(): string {
 \`\`\`space-lua
 config.set("labTest.denied", "${DENIED_TEXT}")
 config.set("proposals", { proposalPrefix = "Agent/Proposals/" })
+config.set("dr.workflow", "default")
 ${SHIPPED_TRANSFORM}
 \`\`\`
 `;

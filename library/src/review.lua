@@ -155,6 +155,9 @@ function proposals.act(name, action)
 	proposals.exclusive(function()
 		local ok, result = action()
 		if ok then
+			if type(result) == "table" and result.draft then
+				editor.flashNotification(name .. ": applied; the draft is " .. result.draft)
+			end
 			proposals.goOn(name, result and result.group)
 		else
 			editor.flashNotification(name .. ": " .. tostring(result), "error")
@@ -423,6 +426,13 @@ function proposals.reviewView(name)
 	end
 	if result.plan and result.plan.refuse then
 		body.appendChild(proposals.notice("Applying is refused: " .. result.plan.refuse .. ".", c.removedLine))
+	elseif result.plan and result.plan.transition ~= nil then
+		local plan = result.plan
+		local text = "Applying runs " .. tostring(plan.label or plan.transition) .. ": version " .. (plan.from ~= nil and tostring(plan.from) or "n")
+			.. " stays in force and a draft of version " .. (plan.to ~= nil and tostring(plan.to) or "n+1")
+			.. " (" .. (plan.draft ~= nil and tostring(plan.draft) or "a new draft") .. ") gets the proposed text."
+		if plan.question ~= nil then text = text .. " " .. tostring(plan.question) end
+		body.appendChild(proposals.notice(text, c.warning))
 	elseif result.plan then
 		local plan = result.plan
 		local archive = plan.archive or plan.archiveName or "an archive page"
@@ -631,7 +641,7 @@ function proposals.list(target)
 			elseif result.plan and result.plan.refuse then
 				state = "open, refused: " .. result.plan.refuse
 			elseif result.plan then
-				state = "open, new version"
+				state = result.plan.transition ~= nil and "open, new draft" or "open, new version"
 			elseif state == "open" and result.changed and proposal.action ~= "edit" then
 				state = "open, page changed"
 			end

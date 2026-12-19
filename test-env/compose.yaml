@@ -23,7 +23,7 @@
 name: silverbullet-mcp-test
 
 # Pulled at the release under test; `--build` builds it from a working copy
-# instead. LIBRARIES_REF (the commit tagged itam-v0.11.0-rc.1, the ITAM 0.11.0
+# instead. LIBRARIES_REF (the commit tagged itam-v0.11.0-rc.2, the ITAM 0.11.0
 # release candidate) lives here only: CI reads it from this file for the
 # published image.
 x-tools: &tools
@@ -32,7 +32,7 @@ x-tools: &tools
     context: ..
     dockerfile: test-env/Dockerfile
     args:
-      LIBRARIES_REF: ${LIBRARIES_REF:-efff8e02fba16c51e6d9a5e725fd4187913bb1d5}
+      LIBRARIES_REF: ${LIBRARIES_REF:-54d291eb12370fe16f154a423e05d77d87a0d15a}
   networks:
     - default
 

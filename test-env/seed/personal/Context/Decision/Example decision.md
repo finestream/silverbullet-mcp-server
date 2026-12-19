@@ -4,6 +4,7 @@ tags:
 - dr
 version: 1
 status: accepted
+owner: test-person
 ---
 # Example decision
 

@@ -47,50 +47,76 @@ const first = (s: string, n = 300) => s.replace(/\s+/g, " ").slice(0, n);
 async function main() {
   const sbSpace = process.env.SB_SPACE || SPACE || "";
   const sb = sbClient(SB_URL);
-  const archive = `${VERSION_TARGET.replace(/\/[^/]*$/, "")}/Archive/${VERSION_TARGET.replace(/^.*\//, "")} v1`;
+  const draft = `${VERSION_TARGET.replace(/\/[^/]*$/, "").replace(/^Context\//, "")}/Drafts/${VERSION_TARGET.replace(/^.*\//, "")}`; // Decision/Drafts/Example decision
+  const quoted = JSON.stringify;
   const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
-  // Runs the check, then restores the seeded decision (version 1) and deletes the archive page, also when a check
-  // fails, so that the check can run again.
+  // Seals the seeded decision as the person, runs the checks, then restores the seed (draft deleted, seal removed,
+  // decision rewritten from the seed), also when a check fails, so that the check can run again.
   const versionCheck = async () => {
     const seedText = readFileSync(new URL(`../test-env/seed/personal/${VERSION_TARGET}.md`, import.meta.url), "utf8");
     try {
-      await versionSteps();
+      await versionSteps(seedText);
     } finally {
-      const restored = await lua(`space.writePage(${JSON.stringify(VERSION_TARGET)}, ${JSON.stringify(seedText)}) if space.pageExists(${JSON.stringify(archive)}) then space.deletePage(${JSON.stringify(archive)}) end return true`);
-      check(restored.result === true, `${VERSION_TARGET}: restored to version 1, ${archive} deleted`, restored.error ?? restored.raw);
+      const restored = await lua(`if space.pageExists(${quoted(draft)}) then space.deletePage(${quoted(draft)}) end
+pcall(ITAM.unseal, ${quoted(VERSION_TARGET)})
+space.writePage(${quoted(VERSION_TARGET)}, ${quoted(seedText)})
+return not space.pageExists(${quoted(draft)})`);
+      check(restored.result === true, `${VERSION_TARGET}: restored from the seed, ${draft} deleted, seal removed`, restored.error ?? restored.raw);
     }
   };
-  const versionSteps = async () => {
+  const versionSteps = async (seedText: string) => {
     await sb.runtimeReady(SB_PERSON_TOKEN, sbSpace);
-    const has = await sb.lua(SB_PERSON_TOKEN, sbSpace, 'return {type(ITAM) == "table" and type(ITAM.versionPlan), type(ITAM) == "table" and type(ITAM.newVersion)}');
+    const has = await lua('return {type(ITAM) == "table" and type(ITAM.versionPlan), type(ITAM) == "table" and type(ITAM.newVersion)}');
     check(JSON.stringify(has.result) === '["function","function"]', "ITAM provides versionPlan and newVersion", has.error ?? has.raw);
+    const read = async (page: string) => {
+      const r = await lua(`return space.readPage(${quoted(page)})`);
+      return typeof r.result === "string" ? r.result : null;
+    };
 
     const target = await call("read-note", { filename: VERSION_TARGET });
     check(!target.isError && /\nversion: 1\n/.test(target.data?.content ?? ""), `read-note ${VERSION_TARGET}: version 1`, target.isError ? target.text : first(target.data?.content ?? ""));
     if (target.isError) return;
-    const name = `Acceptance ${stamp} version`;
-    const proposed = await call("propose-edit", { filename: VERSION_TARGET, name, reason: "Acceptance test: raise the version.", expectedRevision: target.data!.revision, edits: [{ oldText: "\nversion: 1\n", newText: "\nversion: 2\n" }] });
-    check(!proposed.isError, `propose-edit ${VERSION_TARGET}: version 1 to 2 proposed`, proposed.text);
-    if (proposed.isError) return;
-    const proposal = String(proposed.data?.proposal ?? "").replace(/^.*?(?=Agent\/Proposals\/)/, ""); // the page name inside the space, without the space prefix
-    const applied = await lua(`local ok, why = proposals.apply(${JSON.stringify(proposal)}, {unbound = true, versioning = true}) return {ok, type(why) == "string" and why or ""}`);
-    check((applied.result as unknown[] | undefined)?.[0] === true,"the person applies the proposal as a new version", applied.error ?? applied.raw);
-    if ((applied.result as unknown[] | undefined)?.[0] !== true) return;
 
-    const read = async (page: string) => {
-      const r = await lua(`return space.readPage(${JSON.stringify(page)})`);
-      if (r.error !== undefined || typeof r.result !== "string") fail(`read ${page}`, r.error ?? r.raw);
-      return typeof r.result === "string" ? r.result : "";
-    };
-    const old = await read(archive);
-    check(/\nstatus: superseded\n/.test(old), `${archive}: exists with status superseded`, first(old));
+    // 9. ITAM's plan for the sealed seeded decision is the workflow's modify transition.
+    const sealedNow = await lua(`ITAM.seal(${quoted(VERSION_TARGET)}) return true`);
+    check(sealedNow.error === undefined, `ITAM.seal ${VERSION_TARGET} as the person`, sealedNow.error ?? sealedNow.raw);
+    const plan = await lua(`local old = space.readPage(${quoted(VERSION_TARGET)})
+local plan = ITAM.versionPlan(${quoted(VERSION_TARGET)}, old, old .. "Changed.\\n")
+return type(plan) == "table" and plan.transition or tostring(plan)`);
+    check(plan.result === "modify", "ITAM.versionPlan: a plan whose transition is modify", plan.error ?? plan.raw);
+    if (plan.result !== "modify") return;
+
+    // 10. The agent proposes a change of the body; the person applies it: a draft of version 2 holds it.
+    const edit = { oldText: "A synthetic decision record", newText: "A changed synthetic decision record" };
+    const propose = async (label: string) => call("propose-edit", { filename: VERSION_TARGET, name: `Acceptance ${stamp} ${label}`, reason: "Acceptance test: change the body.", expectedRevision: (await call("read-note", { filename: VERSION_TARGET })).data!.revision, edits: [edit] });
+    const pageOf = (p: Result) => String(p.data?.proposal ?? "").replace(/^.*?(?=Agent\/Proposals\/)/, ""); // the page name inside the space, without the space prefix
+    const proposed = await propose("draft");
+    check(!proposed.isError, `propose-edit ${VERSION_TARGET}: body change proposed`, proposed.text);
+    if (proposed.isError) return;
+    const proposal = pageOf(proposed);
+    const applied = await lua(`local ok, result = proposals.apply(${quoted(proposal)}, {unbound = true, versioning = true}) return {ok, type(result) == "table" and result.draft or tostring(result)}`);
+    check((applied.result as unknown[] | undefined)?.[0] === true, "the person applies the proposal: a draft is started", applied.error ?? applied.raw);
+    if ((applied.result as unknown[] | undefined)?.[0] !== true) return;
+    const drafted = await read(draft);
+    check(drafted !== null && /\nstatus: draft\n/.test(drafted) && /\nversion: 2\n/.test(drafted) && drafted.includes(edit.newText), `${draft}: status draft, version 2, the proposed body`, first(drafted ?? "missing"));
     const now = await read(VERSION_TARGET);
-    const today = String((await lua('return os.date("%Y-%m-%d")')).result ?? "");
-    check(/\nversion: 2\n/.test(now), `${VERSION_TARGET}: version 2`, first(now));
-    check(today !== "" && new RegExp(`\\ndate: "?${today}`).test(now), `${VERSION_TARGET}: today's date`, first(now));
-    check(now.includes(`[[${archive}]]`) && /supersedes/.test(now), `${VERSION_TARGET}: supersedes ${archive}`, first(now));
-    const closed = await lua(`local p = proposals.read(${JSON.stringify(proposal)}) return p == nil or p.outcome == "applied"`);
+    check(now === seedText, `${VERSION_TARGET}: byte-identical to the seed`, first(now ?? ""));
+    const state = await lua(`return ITAM.sealState(${quoted(VERSION_TARGET)})`);
+    check(state.result === "sealed", `${VERSION_TARGET}: sealState is sealed`, state.error ?? state.raw);
+    const closed = await lua(`local p = proposals.read(${quoted(proposal)}) return p == nil or p.outcome == "applied"`);
     check(closed.result === true, `${proposal}: closed`, closed.error ?? closed.raw);
+
+    // 11. With the draft open, a second proposal is refused with a reason that names the draft.
+    const second = await propose("second");
+    check(!second.isError, `propose-edit ${VERSION_TARGET}: a second body change proposed`, second.text);
+    if (second.isError) return;
+    const other = pageOf(second);
+    const refused = await lua(`local ok, why = proposals.apply(${quoted(other)}, {unbound = true, versioning = true}) return {ok, tostring(why)}`);
+    const [okSecond, why] = (refused.result as [boolean, string] | undefined) ?? [true, ""];
+    check(okSecond === false && why.includes(draft), "a second proposal is refused with a reason that names the draft", refused.error ?? refused.raw);
+    check((await read(VERSION_TARGET)) === seedText && (await read(draft)) === drafted, "nothing was written by the refused proposal", "");
+    const open = await lua(`local p = proposals.read(${quoted(other)}) return p ~= nil and p.outcome == "open"`);
+    check(open.result === true, `${other}: stays open`, open.error ?? open.raw);
   };
 
   const base = new URL(URL_);
