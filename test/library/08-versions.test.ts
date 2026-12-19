@@ -60,6 +60,7 @@ const isOpen = (name: string) => lua<boolean>(`return proposals.read(${luaString
 
 beforeEach(async () => {
   await clean();
+  await lua(`pcall(space.deletePage, ${luaString(DRAFT)}) return true`);
   await configure({ afterLast: "T/Done" });
   await lua(STAND_IN);
 });
@@ -316,7 +317,7 @@ test("workflow: Apply all and Apply group apply the plain proposal and list the 
   await writeProposal("P/b plain", { action: "edit", target: "T/Plain", revision: await revisionOf("one\n"), group: "g", reason: "x", edits: [{ oldText: "one", newText: "two", expectedMatches: 1 }] });
   await writePage("T/Other", sealed);
   await writeProposal("P/c refused", { action: "edit", target: "T/Other", revision: await revisionOf(sealed), group: "g", reason: "x", edits: [{ oldText: "Text.", newText: "Other.", expectedMatches: 1 }] });
-  await lua(`${WORKFLOW("plan")}
+  await lua(`${WORKFLOW("plan").replace(/\nreturn true$/, "")}
 local plan = ITAM.versionPlan
 ITAM.versionPlan = function(target, old, new)
   if target == "T/Other" then return { refuse = "may not modify" } end
