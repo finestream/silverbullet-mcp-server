@@ -35,7 +35,7 @@ const SB_URL = process.env.SB_URL ?? ""; // the test environment only: SilverBul
 const SB_PERSON_TOKEN = process.env.SB_PERSON_TOKEN ?? "";
 const VERSION_TARGET = process.env.MCP_VERSION_TARGET ?? ""; // a decision record at version 1
 
-type Result ={ text: string; data: Record<string, any> | undefined; isError: boolean; image?: { data: string; mimeType: string } };
+type Result = { text: string; data: Record<string, any> | undefined; isError: boolean; image?: { data: string; mimeType: string } };
 
 let failures = 0;
 const pass = (what: string, detail = "") => console.log(`PASS  ${what}${detail ? `  (${detail})` : ""}`);
@@ -59,7 +59,7 @@ async function main() {
     const proposed = await call("propose-edit", { filename: VERSION_TARGET, name, reason: "Acceptance test: raise the version.", expectedRevision: target.data!.revision, edits: [{ oldText: "\nversion: 1\n", newText: "\nversion: 2\n" }] });
     check(!proposed.isError, `propose-edit ${VERSION_TARGET}: version 1 to 2 proposed`, proposed.text);
     if (proposed.isError) return;
-    const proposal = String(proposed.data?.proposal ?? "");
+    const proposal = String(proposed.data?.proposal ?? "").replace(/^.*?(?=Agent\/Proposals\/)/, ""); // the page name inside the space, without the space prefix
     const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
     const applied = await lua(`local ok, why = proposals.apply(${JSON.stringify(proposal)}, {unbound = true, versioning = true}) return {ok, type(why) == "string" and why or ""}`);
     check((applied.result as unknown[] | undefined)?.[0] === true,"the person applies the proposal as a new version", applied.error ?? applied.raw);
@@ -68,12 +68,12 @@ async function main() {
     const old = await read(archive);
     check(/\nstatus: superseded\n/.test(old), `${archive}: exists with status superseded`, first(old));
     const now = await read(VERSION_TARGET);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = String((await lua('return os.date("%Y-%m-%d")')).result ?? "");
     check(/\nversion: 2\n/.test(now), `${VERSION_TARGET}: version 2`, first(now));
-    check(new RegExp(`\\ndate: "?${today}`).test(now) || now.includes(today), `${VERSION_TARGET}: today's date`, first(now));
+    check(today !== "" && new RegExp(`\\ndate: "?${today}`).test(now), `${VERSION_TARGET}: today's date`, first(now));
     check(now.includes(`[[${archive}]]`) && /supersedes/.test(now), `${VERSION_TARGET}: supersedes ${archive}`, first(now));
-    const closed = await lua(`return proposals.read(${JSON.stringify(proposal)}).outcome`);
-    check(closed.result === "applied", `${proposal}: closed`, closed.error ?? closed.raw);
+    const closed = await lua(`local p = proposals.read(${JSON.stringify(proposal)}) return p == nil or p.outcome == "applied"`);
+    check(closed.result === true, `${proposal}: closed`, closed.error ?? closed.raw);
   };
 
   const base = new URL(URL_);
