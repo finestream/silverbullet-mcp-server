@@ -376,7 +376,11 @@ function proposals.reviewView(name)
 	local function addChange()
 		if proposal.action == "edit" then
 			if result.new then
-				addViews(proposals.formattedDiff(result.old, result.new), proposals.textDiff(result.old, result.new), proposals.holdsHtml(result.new))
+				-- with a version plan, the text as ITAM will write it (today's
+				-- date, supersedes) when the plan gives it
+				local after = result.new
+				if result.plan and type(result.plan.text) == "string" then after = result.plan.text end
+				addViews(proposals.formattedDiff(result.old, after), proposals.textDiff(result.old, after), proposals.holdsHtml(after))
 			end
 		elseif proposal.action == "delete" then
 			body.appendChild(proposals.notice("Deletes the page " .. proposal.target .. ".", c.removedLine))
@@ -417,6 +421,14 @@ function proposals.reviewView(name)
 	elseif result.changed and proposal.action ~= "edit" then
 		body.appendChild(proposals.notice("The page changed after this proposal was written. Look at it before you apply.", c.warning))
 	end
+	if result.plan and result.plan.refuse then
+		body.appendChild(proposals.notice("Applying is refused: " .. result.plan.refuse .. ".", c.removedLine))
+	elseif result.plan then
+		local plan = result.plan
+		local archive = plan.archive or plan.archiveName or "an archive page"
+		local version = plan.version or plan.from
+		body.appendChild(proposals.notice("Applying also archives version " .. (version ~= nil and tostring(version) or "n") .. " as " .. tostring(archive) .. " (status superseded) and sets date and supersedes.", c.warning))
+	end
 	addChange()
 	if result.edited then
 		header.appendChild(proposals.button("Accept", function()
@@ -426,7 +438,7 @@ function proposals.reviewView(name)
 		header.appendChild(proposals.button("Revert to proposal", function() proposals.revertShown(name, expect) end))
 	else
 		header.appendChild(proposals.button("Apply", function()
-			proposals.act(name, function() return proposals.apply(name, { changed = true, expect = expect }) end)
+			proposals.act(name, function() return proposals.apply(name, { changed = true, versioning = true, expect = expect }) end)
 		end))
 		if proposal.action == "move" then
 			-- no working copy: the page itself is edited; the review then warns that it changed
@@ -489,8 +501,9 @@ virtualPage.define {
 --
 -- Applies several proposals one after the other, each as
 -- proposals.apply does without `changed`: a stale one, one with a
--- working copy, and a delete or move of a page that changed since are
--- left for their own review. `expects` holds the binding of each name
+-- working copy, an edit that makes a new version of its page (ITAM) and
+-- a delete or move of a page that changed since are left for their own
+-- review. `expects` holds the binding of each name
 -- as it was listed; one that changed since is left out too, and one
 -- without a binding (it could not be read when listed) is not applied.
 --
@@ -615,6 +628,10 @@ function proposals.list(target)
 			local state = result.state
 			if result.edited then
 				state = "edited"
+			elseif result.plan and result.plan.refuse then
+				state = "open, refused: " .. result.plan.refuse
+			elseif result.plan then
+				state = "open, new version"
 			elseif state == "open" and result.changed and proposal.action ~= "edit" then
 				state = "open, page changed"
 			end
