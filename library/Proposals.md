@@ -65,6 +65,7 @@ The first lists every open proposal, the second only those for one page (put it 
 * **A proposal that no longer fits is stale.** Every text an edit expects must still occur in the page as often as the proposal says, when the proposal is shown and again when it is applied; a move needs the new name to be free; a page to delete or move must exist. A stale proposal says why and can only be rejected. Nothing is matched approximately: the agent proposes again.
 * **A delete or a move of a page that changed after the proposal was written** says so and can still be applied from its review. *Apply all* and *Apply group* leave it out, as they do a stale proposal and one with a working copy.
 * **A raised `version` on a decision record makes a new version**, where the space has the ITAM library with `ITAM.versionPlan` and `ITAM.newVersion`. Before *Apply* writes an edit, and before *Accept* writes your working copy, the library asks `ITAM.versionPlan(target, old, new)`. With no plan the page is written as usual; with a plan `ITAM.newVersion` writes it instead, archiving the old version (status superseded) and setting `date` and `supersedes`; with a refusal nothing is written and the proposal stays open. The review says "Applying also archives version n as <archive> (status superseded) and sets date and supersedes" and shows the frontmatter after the change, or gives the refusal, and *Apply* refuses. *Apply all* and *Apply group* leave such a proposal out and name it. The library holds no rule for this: the tag, fields and archive come from ITAM. Without ITAM nothing changes.
+* **Under ITAM's decision workflow, applying starts a draft of the next version.** ITAM may answer a plan with a `transition` (`{ transition, label, from, to, draft, question, text }`) instead of one with an `archive`; the library tells them apart by those fields only. `ITAM.newVersion` then returns the draft's name, or nil and the reason, and nil refuses the apply with that reason: nothing is written and the proposal stays open. The review says "Applying runs <label>: version <from> stays in force and a draft of version <to> (<draft>, or "a new draft") gets the proposed text. <question>" and shows the frontmatter of the plan's text; after *Apply* the notification names the draft page. ITAM decides each case (a draft is applied in place; a decision that is proposed, sealed but not in force, not modifiable by you, or with a draft open is refused with ITAM's reason). *Apply all* and *Apply group* leave out every proposal with a plan of either kind, or a refusal, and list each with its reason. *Accept* behaves as *Apply*, with your working copy's text.
 * **The batch** is the open proposals of one group (those without a group form one batch), in the order of the list. What you applied or rejected is remembered in this browser until none of the batch's proposals is open any more, here or in another browser, which is what keeps the counter stable; proposals that arrive while a batch is open join it.
 * **A working copy is a page like any other** while it exists: it has the frontmatter and tags of the page it copies, and appears in queries. *Accept* checks that the page did not change since the copy was made; that revision is kept in this browser, so a copy made in another browser is accepted only after a confirmation.
 * **The bar above a working copy is a view** docked at the top of the page (*Change proposal*). If you close it, the review page of the proposal still offers the same actions.
@@ -516,8 +517,13 @@ end
 -- asked now), with ITAM.newVersion, which archives the old version.
 -- Nothing is written when ITAM refuses or the step fails.
 --
+-- A plan with a `transition` (a draft made by the workflow) is told
+-- from one with `archive` by its fields only: ITAM.newVersion then
+-- returns the draft's name, or nil and the reason.
+--
 -- Returns:
---   true, or false and the reason.
+--   true (and the draft's name for a plan with a transition), or false
+--   and the reason.
 -----------------------------------------------------------------------
 function proposals.write(target, new, plan)
 	if plan == nil then
@@ -529,6 +535,16 @@ function proposals.write(target, new, plan)
 		return true
 	end
 	if plan.refuse then return false, plan.refuse end
+	if plan.transition ~= nil then
+		local called, draft, why = pcall(ITAM.newVersion, target, { text = new })
+		if not called then return false, "the draft could not be made: " .. tostring(draft) end
+		if draft == nil or draft == false then return false, why ~= nil and tostring(why) or "the draft could not be made" end
+		if type(draft) == "table" then
+			if draft.refuse ~= nil then return false, tostring(draft.refuse) end
+			draft = draft.name or draft.draft or draft.page
+		end
+		return true, draft ~= nil and tostring(draft) or nil
+	end
 	local called, answer = pcall(ITAM.newVersion, target, { text = new })
 	if not called then return false, "the new version could not be made: " .. tostring(answer) end
 	if answer == false then return false, "the new version could not be made" end
@@ -1011,7 +1027,8 @@ end
 -- An edit that ITAM answers with a version plan (a raised `version` on
 -- a decision record) is applied, with ITAM.newVersion, only with
 -- options.versioning = true, which the review passes because it showed
--- the plan; "Apply all" does not. An edit ITAM refuses is not applied
+-- the plan; "Apply all" does not. With a plan that has a `transition`
+-- the proposal returned has `draft`, the draft's name. An edit ITAM refuses is not applied
 -- and the proposal stays open.
 --
 -- Returns:
@@ -1034,6 +1051,7 @@ function proposals.apply(name, options)
 		end
 		local written, why = proposals.write(proposal.target, result.new, result.plan)
 		if not written then return false, why end
+		proposal.draft = why
 	elseif result.changed and not options.changed then
 		return false, "the page changed after the proposal was written: review it on its own"
 	elseif proposal.action == "delete" then
@@ -1186,6 +1204,7 @@ function proposals.accept(name, text, unchecked, expect)
 	end
 	local written, writeWhy = proposals.write(proposal.target, text)
 	if not written then return false, writeWhy end
+	proposal.draft = writeWhy
 	local closed, closeErr = pcall(proposals.close, name, proposal.group, "applied")
 	if not closed then
 		print("proposals: the change of " .. name .. " was made, but closing it failed: " .. tostring(closeErr))
@@ -2053,6 +2072,9 @@ function proposals.act(name, action)
 	proposals.exclusive(function()
 		local ok, result = action()
 		if ok then
+			if type(result) == "table" and result.draft then
+				editor.flashNotification(name .. ": applied; the draft is " .. result.draft)
+			end
 			proposals.goOn(name, result and result.group)
 		else
 			editor.flashNotification(name .. ": " .. tostring(result), "error")
@@ -2321,6 +2343,13 @@ function proposals.reviewView(name)
 	end
 	if result.plan and result.plan.refuse then
 		body.appendChild(proposals.notice("Applying is refused: " .. result.plan.refuse .. ".", c.removedLine))
+	elseif result.plan and result.plan.transition ~= nil then
+		local plan = result.plan
+		local text = "Applying runs " .. tostring(plan.label or plan.transition) .. ": version " .. (plan.from ~= nil and tostring(plan.from) or "n")
+			.. " stays in force and a draft of version " .. (plan.to ~= nil and tostring(plan.to) or "n+1")
+			.. " (" .. (plan.draft ~= nil and tostring(plan.draft) or "a new draft") .. ") gets the proposed text."
+		if plan.question ~= nil then text = text .. " " .. tostring(plan.question) end
+		body.appendChild(proposals.notice(text, c.warning))
 	elseif result.plan then
 		local plan = result.plan
 		local archive = plan.archive or plan.archiveName or "an archive page"
@@ -2529,7 +2558,7 @@ function proposals.list(target)
 			elseif result.plan and result.plan.refuse then
 				state = "open, refused: " .. result.plan.refuse
 			elseif result.plan then
-				state = "open, new version"
+				state = result.plan.transition ~= nil and "open, new draft" or "open, new version"
 			elseif state == "open" and result.changed and proposal.action ~= "edit" then
 				state = "open, page changed"
 			end

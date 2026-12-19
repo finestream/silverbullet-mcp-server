@@ -437,8 +437,13 @@ end
 -- asked now), with ITAM.newVersion, which archives the old version.
 -- Nothing is written when ITAM refuses or the step fails.
 --
+-- A plan with a `transition` (a draft made by the workflow) is told
+-- from one with `archive` by its fields only: ITAM.newVersion then
+-- returns the draft's name, or nil and the reason.
+--
 -- Returns:
---   true, or false and the reason.
+--   true (and the draft's name for a plan with a transition), or false
+--   and the reason.
 -----------------------------------------------------------------------
 function proposals.write(target, new, plan)
 	if plan == nil then
@@ -450,6 +455,16 @@ function proposals.write(target, new, plan)
 		return true
 	end
 	if plan.refuse then return false, plan.refuse end
+	if plan.transition ~= nil then
+		local called, draft, why = pcall(ITAM.newVersion, target, { text = new })
+		if not called then return false, "the draft could not be made: " .. tostring(draft) end
+		if draft == nil or draft == false then return false, why ~= nil and tostring(why) or "the draft could not be made" end
+		if type(draft) == "table" then
+			if draft.refuse ~= nil then return false, tostring(draft.refuse) end
+			draft = draft.name or draft.draft or draft.page
+		end
+		return true, draft ~= nil and tostring(draft) or nil
+	end
 	local called, answer = pcall(ITAM.newVersion, target, { text = new })
 	if not called then return false, "the new version could not be made: " .. tostring(answer) end
 	if answer == false then return false, "the new version could not be made" end
@@ -932,7 +947,8 @@ end
 -- An edit that ITAM answers with a version plan (a raised `version` on
 -- a decision record) is applied, with ITAM.newVersion, only with
 -- options.versioning = true, which the review passes because it showed
--- the plan; "Apply all" does not. An edit ITAM refuses is not applied
+-- the plan; "Apply all" does not. With a plan that has a `transition`
+-- the proposal returned has `draft`, the draft's name. An edit ITAM refuses is not applied
 -- and the proposal stays open.
 --
 -- Returns:
@@ -955,6 +971,7 @@ function proposals.apply(name, options)
 		end
 		local written, why = proposals.write(proposal.target, result.new, result.plan)
 		if not written then return false, why end
+		proposal.draft = why
 	elseif result.changed and not options.changed then
 		return false, "the page changed after the proposal was written: review it on its own"
 	elseif proposal.action == "delete" then
@@ -1107,6 +1124,7 @@ function proposals.accept(name, text, unchecked, expect)
 	end
 	local written, writeWhy = proposals.write(proposal.target, text)
 	if not written then return false, writeWhy end
+	proposal.draft = writeWhy
 	local closed, closeErr = pcall(proposals.close, name, proposal.group, "applied")
 	if not closed then
 		print("proposals: the change of " .. name .. " was made, but closing it failed: " .. tostring(closeErr))

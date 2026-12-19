@@ -60,6 +60,7 @@ const isOpen = (name: string) => lua<boolean>(`return proposals.read(${luaString
 
 beforeEach(async () => {
   await clean();
+  await lua(`pcall(space.deletePage, ${luaString(DRAFT)}) return true`);
   await configure({ afterLast: "T/Done" });
   await lua(STAND_IN);
 });
@@ -216,4 +217,140 @@ test("version: without ITAM a proposal that raises version is applied as before"
   assert.equal((await apply("P/plain"))[0], true);
   assert.equal(await readPage(DR), to);
   assert.equal(await readPage(ARCHIVE(2)), null);
+});
+
+// ---- ITAM's decision workflow: a plan with a `transition` (a draft of the next version) ----
+
+const DRAFT = "Drafts/T/Decision";
+/** A stand-in with the workflow: the sealed page stays, newVersion makes the draft and returns its name. */
+const WORKFLOW = (mode: "plan" | "nodraft" | "draft" | "refuse" | "fails") => `
+local mode = ${luaString(mode)}
+ITAM = {
+  versionPlan = function(target, old, new)
+    if mode == "draft" then return nil end
+    if mode == "refuse" then return { refuse = "a draft is open: ${DRAFT}" } end
+    return { transition = "modify", label = "Modify", from = 1, to = 2, draft = mode ~= "nodraft" and ${luaString(DRAFT)} or nil,
+      question = "Start the draft?", text = "---\\ntags: dr\\nversion: 2\\nstatus: draft\\n---\\nPlanned.\\n" }
+  end,
+  newVersion = function(target, args)
+    if mode == "fails" then return nil, "the draft could not be started: boom" end
+    space.writePage(${luaString(DRAFT)}, args.text)
+    return ${luaString(DRAFT)}
+  end
+}
+return true`;
+
+const sealed = `---\ntags: dr\nstatus: accepted\nversion: 1\n---\nText.\n`;
+const changed = `---\ntags: dr\nstatus: accepted\nversion: 1\n---\nChanged.\n`;
+async function proposeSealed(name: string, group?: string) {
+  await writeProposal(name, {
+    action: "edit", target: DR, revision: await revisionOf(sealed), group, reason: "Change.",
+    edits: [{ oldText: "Text.", newText: "Changed.", expectedMatches: 1 }],
+  });
+}
+
+test("workflow: a draft plan calls newVersion with the proposal's text; the target is untouched and the proposal closes", async () => {
+  await writePage(DR, sealed);
+  await proposeSealed("P/wf");
+  await lua(WORKFLOW("plan"));
+  const [ok, proposal] = await apply("P/wf", ", versioning = true");
+  assert.equal(ok, true);
+  assert.equal((proposal as { draft: string }).draft, DRAFT);
+  assert.equal(await readPage(DRAFT), changed);
+  assert.equal(await readPage(DR), sealed);
+  assert.equal(await lua(`return proposals.closed["P/wf"] ~= nil`), true);
+});
+
+test("workflow: the review shows label, versions, draft, question and the frontmatter of plan.text", async () => {
+  await writePage(DR, sealed);
+  await proposeSealed("P/wf review");
+  await lua(WORKFLOW("plan"));
+  await open("review:P/wf review", ".proposals-header");
+  const text = await shown(".proposals-review");
+  assert.match(text, new RegExp(`Applying runs Modify: version 1 stays in force and a draft of version 2 \\(${DRAFT}\\) gets the proposed text\\. Start the draft\\?`));
+  assert.match(text, /status: draft/);
+  await lua(WORKFLOW("nodraft"));
+  await open("review:P/wf review", ".proposals-header");
+  await lua(`proposals.refresh()`);
+  assert.match(await shown(".proposals-review"), /\(a new draft\)/);
+});
+
+test("workflow: a refusal is shown, Apply refuses, the target and the proposal stay", async () => {
+  await writePage(DR, sealed);
+  await proposeSealed("P/wf refused");
+  await lua(WORKFLOW("refuse"));
+  await open("review:P/wf refused", ".proposals-header");
+  assert.match(await shown(".proposals-notice"), /a draft is open/);
+  await click(".proposals-header", "Apply");
+  const [ok, why] = await apply("P/wf refused", ", versioning = true");
+  assert.equal(ok, false);
+  assert.match(String(why), /a draft is open/);
+  assert.equal(await readPage(DR), sealed);
+  assert.equal(await readPage(DRAFT), null);
+  assert.equal(await isOpen("P/wf refused"), true);
+});
+
+test("workflow: a target that is a draft (nil) is written in place", async () => {
+  await writePage(DR, sealed);
+  await proposeSealed("P/wf inplace");
+  await lua(WORKFLOW("draft"));
+  assert.equal((await apply("P/wf inplace", ", versioning = true"))[0], true);
+  assert.equal(await readPage(DR), changed);
+  assert.equal(await readPage(DRAFT), null);
+});
+
+test("workflow: newVersion failing at apply time refuses with its reason, nothing is written, the proposal stays open", async () => {
+  await writePage(DR, sealed);
+  await proposeSealed("P/wf fails");
+  await lua(WORKFLOW("fails"));
+  const [ok, why] = await apply("P/wf fails", ", versioning = true");
+  assert.equal(ok, false);
+  assert.match(String(why), /boom/);
+  assert.equal(await readPage(DR), sealed);
+  assert.equal(await isOpen("P/wf fails"), true);
+});
+
+test("workflow: Apply all and Apply group apply the plain proposal and list the draft and the refused ones with reasons", async () => {
+  await writePage(DR, sealed);
+  await writePage("T/Plain", "one\n");
+  await proposeSealed("P/a draft", "g");
+  await writeProposal("P/b plain", { action: "edit", target: "T/Plain", revision: await revisionOf("one\n"), group: "g", reason: "x", edits: [{ oldText: "one", newText: "two", expectedMatches: 1 }] });
+  await writePage("T/Other", sealed);
+  await writeProposal("P/c refused", { action: "edit", target: "T/Other", revision: await revisionOf(sealed), group: "g", reason: "x", edits: [{ oldText: "Text.", newText: "Other.", expectedMatches: 1 }] });
+  await lua(`${WORKFLOW("plan").replace(/\nreturn true$/, "")}
+local plan = ITAM.versionPlan
+ITAM.versionPlan = function(target, old, new)
+  if target == "T/Other" then return { refuse = "may not modify" } end
+  if target == "T/Plain" then return nil end
+  return plan(target, old, new)
+end
+return true`);
+  await indexed(["P/a draft", "P/b plain", "P/c refused"]);
+  const [applied, failed] = await lua<[number, Record<string, string>]>(
+    `local expects = {}
+for _, n in ipairs({"P/a draft", "P/b plain", "P/c refused"}) do expects[n] = proposals.binding(proposals.read(n)) end
+return {proposals.applyMany({"P/a draft", "P/b plain", "P/c refused"}, expects)}`,
+  );
+  assert.equal(applied, 1);
+  const lines = Object.values(failed).join(";");
+  assert.match(lines, /P\/a draft .*new version/);
+  assert.match(lines, /P\/c refused .*may not modify/);
+  assert.equal(await readPage("T/Plain"), "two\n");
+  assert.equal(await readPage(DR), sealed);
+  assert.equal(await readPage(DRAFT), null);
+  assert.equal(await isOpen("P/a draft"), true);
+  assert.equal(await isOpen("P/c refused"), true);
+});
+
+test("workflow: Accept with a draft plan calls newVersion with the working copy's text", async () => {
+  await writePage(DR, sealed);
+  await proposeSealed("P/wf copy");
+  await lua(WORKFLOW("plan"));
+  await lua(`return proposals.makeCopy("P/wf copy", false) ~= nil`);
+  const copy = sealed.replace("Text.", "Mine.");
+  await writePage("Working copies/P/wf copy", copy);
+  const [ok] = await lua<[boolean, unknown]>(`return {proposals.accept("P/wf copy", nil, true)}`);
+  assert.equal(ok, true);
+  assert.equal(await readPage(DRAFT), copy);
+  assert.equal(await readPage(DR), sealed);
 });
