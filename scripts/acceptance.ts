@@ -81,7 +81,7 @@ return not space.pageExists(${quoted(draft)})`);
     const sealedNow = await lua(`ITAM.seal(${quoted(VERSION_TARGET)}) return true`);
     check(sealedNow.error === undefined, `ITAM.seal ${VERSION_TARGET} as the person`, sealedNow.error ?? sealedNow.raw);
     const plan = await lua(`local old = space.readPage(${quoted(VERSION_TARGET)})
-local plan = ITAM.versionPlan(${quoted(VERSION_TARGET)}, old, old .. "Changed.\\n")
+local plan = ITAM.versionPlan(${quoted(VERSION_TARGET)}, old, (old:gsub("\\nversion: 1\\n", "\\nversion: 2\\n", 1)) .. "Changed.\\n")
 return type(plan) == "table" and plan.transition or tostring(plan)`);
     check(plan.result === "modify", "ITAM.versionPlan: a plan whose transition is modify", plan.error ?? plan.raw);
     if (plan.result !== "modify") return;
