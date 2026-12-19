@@ -64,6 +64,7 @@ The first lists every open proposal, the second only those for one page (put it 
 
 * **A proposal that no longer fits is stale.** Every text an edit expects must still occur in the page as often as the proposal says, when the proposal is shown and again when it is applied; a move needs the new name to be free; a page to delete or move must exist. A stale proposal says why and can only be rejected. Nothing is matched approximately: the agent proposes again.
 * **A delete or a move of a page that changed after the proposal was written** says so and can still be applied from its review. *Apply all* and *Apply group* leave it out, as they do a stale proposal and one with a working copy.
+* **A raised `version` on a decision record makes a new version**, where the space has the ITAM library with `ITAM.versionPlan` and `ITAM.newVersion`. Before *Apply* writes an edit, and before *Accept* writes your working copy, the library asks `ITAM.versionPlan(target, old, new)`. With no plan the page is written as usual; with a plan `ITAM.newVersion` writes it instead, archiving the old version (status superseded) and setting `date` and `supersedes`; with a refusal nothing is written and the proposal stays open. The review says "Applying also archives version n as <archive> (status superseded) and sets date and supersedes" and shows the frontmatter after the change, or gives the refusal, and *Apply* refuses. *Apply all* and *Apply group* leave such a proposal out and name it. The library holds no rule for this: the tag, fields and archive come from ITAM. Without ITAM nothing changes.
 * **The batch** is the open proposals of one group (those without a group form one batch), in the order of the list. What you applied or rejected is remembered in this browser until none of the batch's proposals is open any more, here or in another browser, which is what keeps the counter stable; proposals that arrive while a batch is open join it.
 * **A working copy is a page like any other** while it exists: it has the frontmatter and tags of the page it copies, and appears in queries. *Accept* checks that the page did not change since the copy was made; that revision is kept in this browser, so a copy made in another browser is accepted only after a confirmation.
 * **The bar above a working copy is a view** docked at the top of the page (*Change proposal*). If you close it, the review page of the proposal still offers the same actions.
@@ -484,6 +485,58 @@ function proposals.suffixPage(name, except)
 end
 
 -----------------------------------------------------------------------
+-- proposals.versionPlan(target, old, new)
+--
+-- Asks ITAM what writing `new` over `old` on `target` would do, where
+-- ITAM provides ITAM.versionPlan and ITAM.newVersion (a page that
+-- raises its `version` on a decision record is archived as a version
+-- of its own). The library holds no rule of its own: the tag, the
+-- fields, the archive folder and the archive name all come from ITAM.
+--
+-- Returns:
+--   nil when the text is written as it is (also without ITAM or
+--   without these functions), the plan ITAM answered, or
+--   { refuse = reason }.
+-----------------------------------------------------------------------
+function proposals.versionPlan(target, old, new)
+	if type(ITAM) ~= "table" or type(ITAM.versionPlan) ~= "function" or type(ITAM.newVersion) ~= "function" then return nil end
+	local ok, plan = pcall(ITAM.versionPlan, target, old, new)
+	if not ok then return { refuse = "ITAM could not be asked about the version: " .. tostring(plan) } end
+	if plan == nil or plan == false then return nil end
+	if type(plan) ~= "table" then return { refuse = "ITAM answered the version plan with " .. tostring(plan) } end
+	if plan.refuse ~= nil then return { refuse = tostring(plan.refuse) } end
+	return plan
+end
+
+-----------------------------------------------------------------------
+-- proposals.write(target, new, plan)
+--
+-- Writes the text of a page: with space.writePage, or, when ITAM has a
+-- plan for it (`plan` when the caller asked already, otherwise it is
+-- asked now), with ITAM.newVersion, which archives the old version.
+-- Nothing is written when ITAM refuses or the step fails.
+--
+-- Returns:
+--   true, or false and the reason.
+-----------------------------------------------------------------------
+function proposals.write(target, new, plan)
+	if plan == nil then
+		local ok, old = pcall(space.readPage, target)
+		if ok then plan = proposals.versionPlan(target, old, new) end
+	end
+	if not plan then
+		space.writePage(target, new)
+		return true
+	end
+	if plan.refuse then return false, plan.refuse end
+	local called, answer = pcall(ITAM.newVersion, target, { text = new })
+	if not called then return false, "the new version could not be made: " .. tostring(answer) end
+	if answer == false then return false, "the new version could not be made" end
+	if type(answer) == "table" and answer.refuse ~= nil then return false, tostring(answer.refuse) end
+	return true
+end
+
+-----------------------------------------------------------------------
 -- proposals.evaluate(proposal)
 --
 -- Tests a proposal against its target as it is now.
@@ -497,6 +550,8 @@ end
 --              copy's text when there is one
 --     edited   edit: true when `new` is a working copy
 --     changed  true when the target is not at the proposal's revision
+--     plan     edit: what ITAM would do with `new`
+--              (proposals.versionPlan), nil when it is written as it is
 --   }
 -----------------------------------------------------------------------
 function proposals.evaluate(proposal)
@@ -514,6 +569,7 @@ function proposals.evaluate(proposal)
 		if copy and proposals.exists(copy) then
 			result.new = space.readPage(copy)
 			result.edited = true
+			result.plan = proposals.versionPlan(proposal.target, old, result.new)
 			return result
 		end
 		local new, why = proposals.applyEdits(old, proposal.edits)
@@ -522,6 +578,7 @@ function proposals.evaluate(proposal)
 			result.why = why
 		end
 		result.new = new
+		if new then result.plan = proposals.versionPlan(proposal.target, old, new) end
 	elseif proposal.action == "move" then
 		if proposals.exists(proposal.to) then
 			result.state = "stale"
@@ -951,6 +1008,12 @@ end
 -- that (proposals.binding), and without one nothing is applied. Only
 -- the tests pass options.unbound = true instead.
 --
+-- An edit that ITAM answers with a version plan (a raised `version` on
+-- a decision record) is applied, with ITAM.newVersion, only with
+-- options.versioning = true, which the review passes because it showed
+-- the plan; "Apply all" does not. An edit ITAM refuses is not applied
+-- and the proposal stays open.
+--
 -- Returns:
 --   true and the proposal, or false and the reason.
 -----------------------------------------------------------------------
@@ -966,7 +1029,11 @@ function proposals.apply(name, options)
 	if result.state == "stale" then return false, "stale: " .. result.why end
 	if result.edited then return false, "it has a working copy: accept or revert that first" end
 	if proposal.action == "edit" then
-		space.writePage(proposal.target, result.new)
+		if result.plan and not result.plan.refuse and not options.versioning then
+			return false, "it makes a new version of the page: review it on its own"
+		end
+		local written, why = proposals.write(proposal.target, result.new, result.plan)
+		if not written then return false, why end
 	elseif result.changed and not options.changed then
 		return false, "the page changed after the proposal was written: review it on its own"
 	elseif proposal.action == "delete" then
@@ -1117,7 +1184,8 @@ function proposals.accept(name, text, unchecked, expect)
 	if base ~= nil and base.revision ~= proposals.revisionOf(old) then
 		return false, proposal.target .. " changed after the working copy was made: revert to the proposal and edit again"
 	end
-	space.writePage(proposal.target, text)
+	local written, writeWhy = proposals.write(proposal.target, text)
+	if not written then return false, writeWhy end
 	local closed, closeErr = pcall(proposals.close, name, proposal.group, "applied")
 	if not closed then
 		print("proposals: the change of " .. name .. " was made, but closing it failed: " .. tostring(closeErr))
@@ -2206,7 +2274,11 @@ function proposals.reviewView(name)
 	local function addChange()
 		if proposal.action == "edit" then
 			if result.new then
-				addViews(proposals.formattedDiff(result.old, result.new), proposals.textDiff(result.old, result.new), proposals.holdsHtml(result.new))
+				-- with a version plan, the text as ITAM will write it (today's
+				-- date, supersedes) when the plan gives it
+				local after = result.new
+				if result.plan and type(result.plan.text) == "string" then after = result.plan.text end
+				addViews(proposals.formattedDiff(result.old, after), proposals.textDiff(result.old, after), proposals.holdsHtml(after))
 			end
 		elseif proposal.action == "delete" then
 			body.appendChild(proposals.notice("Deletes the page " .. proposal.target .. ".", c.removedLine))
@@ -2247,6 +2319,14 @@ function proposals.reviewView(name)
 	elseif result.changed and proposal.action ~= "edit" then
 		body.appendChild(proposals.notice("The page changed after this proposal was written. Look at it before you apply.", c.warning))
 	end
+	if result.plan and result.plan.refuse then
+		body.appendChild(proposals.notice("Applying is refused: " .. result.plan.refuse .. ".", c.removedLine))
+	elseif result.plan then
+		local plan = result.plan
+		local archive = plan.archive or plan.archiveName or "an archive page"
+		local version = plan.version or plan.from
+		body.appendChild(proposals.notice("Applying also archives version " .. (version ~= nil and tostring(version) or "n") .. " as " .. tostring(archive) .. " (status superseded) and sets date and supersedes.", c.warning))
+	end
 	addChange()
 	if result.edited then
 		header.appendChild(proposals.button("Accept", function()
@@ -2256,7 +2336,7 @@ function proposals.reviewView(name)
 		header.appendChild(proposals.button("Revert to proposal", function() proposals.revertShown(name, expect) end))
 	else
 		header.appendChild(proposals.button("Apply", function()
-			proposals.act(name, function() return proposals.apply(name, { changed = true, expect = expect }) end)
+			proposals.act(name, function() return proposals.apply(name, { changed = true, versioning = true, expect = expect }) end)
 		end))
 		if proposal.action == "move" then
 			-- no working copy: the page itself is edited; the review then warns that it changed
@@ -2319,8 +2399,9 @@ virtualPage.define {
 --
 -- Applies several proposals one after the other, each as
 -- proposals.apply does without `changed`: a stale one, one with a
--- working copy, and a delete or move of a page that changed since are
--- left for their own review. `expects` holds the binding of each name
+-- working copy, an edit that makes a new version of its page (ITAM) and
+-- a delete or move of a page that changed since are left for their own
+-- review. `expects` holds the binding of each name
 -- as it was listed; one that changed since is left out too, and one
 -- without a binding (it could not be read when listed) is not applied.
 --
@@ -2445,6 +2526,10 @@ function proposals.list(target)
 			local state = result.state
 			if result.edited then
 				state = "edited"
+			elseif result.plan and result.plan.refuse then
+				state = "open, refused: " .. result.plan.refuse
+			elseif result.plan then
+				state = "open, new version"
 			elseif state == "open" and result.changed and proposal.action ~= "edit" then
 				state = "open, page changed"
 			end
