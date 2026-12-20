@@ -88,21 +88,50 @@ after(async () => {
   await freshRuntime();
 });
 
-test("redaction: space styles are <style> elements in #custom-styles; the document fetches their imports, fonts and backgrounds as \"css\", an image of the page as \"img\"; the inventory tells the page's own read from what is presented", async () => {
-  // The theme's files were fetched when the fresh runtime applied it (before()); they are cached since.
-  const boot = await timing();
+/**
+ * The body of the check. The browser may or may not serve the theme's background from its cache once the
+ * page is shown again, so bg.png counts as presented exactly when the window (opened by clearResourceTimings)
+ * holds a resource-timing entry for it. With `refetch`, the page loads it again with a cache-busting query
+ * in that window, so the entry must exist.
+ */
+async function inventoryTellsReadFromPresented(refetch: boolean) {
   assert.match(await inPage(`document.getElementById("custom-styles").innerHTML`), /<style>[^<]*SbmcpCheck/);
-  for (const [file, initiator] of [["extra.css", "css"], ["face.woff2", "css"], ["bg.png", "css"]]) {
-    assert.ok(boot.some(([f, i]) => f === file && i === initiator), `${file} as ${initiator}: ${JSON.stringify(boot)}`);
+  if (!refetch) {
+    // The theme's files were fetched when the fresh runtime applied it (before()); the window is cleared below,
+    // so only the first call still finds those entries.
+    const boot = await timing();
+    for (const [file, initiator] of [["extra.css", "css"], ["face.woff2", "css"], ["bg.png", "css"]]) {
+      assert.ok(boot.some(([f, i]) => f === file && i === initiator), `${file} as ${initiator}: ${JSON.stringify(boot)}`);
+    }
   }
   await show(BLANK);
   await inPage("performance.clearResourceTimings()");
   await show(PAGE);
-  assert.ok((await timing()).some(([f, i]) => f === "pic.png" && i === "img"), "the image as img");
+  if (refetch) {
+    await inPage(`new Image().src = "/${S.gamma}/.fs/${DIR}/bg.png?fresh=" + Date.now()`);
+    await settled();
+  }
+  const entries = await timing();
+  // A second showing may come from the browser's memory cache and leave no entry (see the [watch] test below).
+  // In the second call pic.png was loaded by the first test, so it may come from the memory cache; there the
+  // same rule as for bg.png applies.
+  if (!refetch) assert.ok(entries.some(([f, i]) => f === "pic.png" && i === "img"), "the image as img");
+  const picEntry = entries.some(([f]) => f === "pic.png");
   const { loads } = await inspect();
   assert.ok(loads.files.includes(`${PAGE}.md`) && !loads.presented!.includes(`${PAGE}.md`), "the page is a read of the client, not presented");
-  assert.ok(loads.presented!.includes(`${DIR}/pic.png`), "the image is presented");
-  assert.ok(!loads.presented!.includes(`${DIR}/bg.png`), "the theme's background, served from the cache, left no entry");
+  if (refetch) assert.equal(loads.presented!.includes(`${DIR}/pic.png`), picEntry, `the image is presented exactly when the window holds an entry for it (entry: ${picEntry})`);
+  else assert.ok(loads.presented!.includes(`${DIR}/pic.png`), "the image is presented");
+  const bgEntry = entries.some(([f]) => f.split("?")[0] === "bg.png");
+  if (refetch) assert.ok(bgEntry, "the forced fetch of the background left an entry");
+  assert.equal(loads.presented!.includes(`${DIR}/bg.png`), bgEntry, `the theme's background is presented exactly when the window holds an entry for it (entry: ${bgEntry})`);
+}
+
+test("redaction: space styles are <style> elements in #custom-styles; the document fetches their imports, fonts and backgrounds as \"css\", an image of the page as \"img\"; the inventory tells the page's own read from what is presented", async () => {
+  await inventoryTellsReadFromPresented(false);
+});
+
+test("redaction: the inventory presents the theme's background when the page fetches it afresh in the window", async () => {
+  await inventoryTellsReadFromPresented(true);
 });
 
 test("[watch] redaction: an image shown again from the browser's memory cache leaves no resource-timing entry (the inventory of the document is the authority)", async () => {
