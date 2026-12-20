@@ -215,6 +215,9 @@ jobs:
     needs: decide
     if: needs.decide.outputs.action == 'merge'
     runs-on: ubuntu-latest
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+      sha: ${{ steps.merge.outputs.sha }}
     permissions:
       contents: write
       pull-requests: write
@@ -237,6 +240,7 @@ jobs:
           printf '%s' "$body" > "$RUNNER_TEMP/body"
           if err=$(gh pr merge "$PR" --squash --match-head-commit "$SHA" --subject "$title (#$PR)" --body-file "$RUNNER_TEMP/body" 2>&1); then
             echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$(gh pr view "$PR" --json mergeCommit --jq .mergeCommit.oid)" >> "$GITHUB_OUTPUT"
           else
             echo "::error::$err"
             { echo "error<<EOF"; echo "$err"; echo "EOF"; } >> "$GITHUB_OUTPUT"
@@ -298,6 +302,63 @@ jobs:
           gh label create needs-person --color B60205 --description "The pipeline stopped; a person has to act" 2>/dev/null || true
           gh pr edit "$PR" --add-label needs-person
           printf 'Both checks pass, but the merge was refused:\n\n```\n%s\n```\n\nThis pull request waits for a person.\n' "$ERR" | gh pr comment "$PR" --body-file -
+
+  main-ci:
+    # `ci.yml` does not start on a push made with this workflow's token; a run
+    # started with workflow_dispatch is the exception. Start it, wait for it, and
+    # raise an issue if main fails.
+    needs: [decide, merge]
+    if: needs.merge.outputs.merged == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ needs.decide.outputs.pr }}
+      MERGE_SHA: ${{ needs.merge.outputs.sha }}
+    steps:
+      - name: Run CI on main for the merge commit
+        id: ci
+        run: |
+          set -euo pipefail
+          gh workflow run ci.yml --ref main
+          run=""
+          for _ in $(seq 1 30); do
+            run=$(gh run list --workflow ci.yml --event workflow_dispatch --branch main --commit "$MERGE_SHA" \
+              --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            echo "::notice::No run for $MERGE_SHA: main has moved on, and the run of the newer merge covers it."
+            exit 0
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          gh run watch "$run" --interval 30 >/dev/null || true
+          conclusion=$(gh run view "$run" --json conclusion --jq .conclusion)
+          echo "Run $run: $conclusion"
+          [ "$conclusion" = success ] || echo "failed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Report a failure of main
+        if: steps.ci.outputs.failed == 'true'
+        env:
+          RUN: ${{ steps.ci.outputs.run }}
+        run: |
+          set -euo pipefail
+          title="main fails CI after #$PR"
+          url="https://github.com/$GH_REPO/actions/runs/$RUN"
+          body=$(printf 'CI on `main` failed for the merge commit %s of #%s: %s\n' "$MERGE_SHA" "$PR" "$url")
+          gh label create needs-person --color B60205 --description "The pipeline stopped; a person has to act" 2>/dev/null || true
+          open=$(gh issue list --state open --label needs-person --search '"main fails CI after" in:title' \
+            --json number,title --jq '[.[] | select(.title | startswith("main fails CI after"))][0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$title" --label needs-person --body "$body"
+          fi
 
   escalate:
     needs: [decide, fix]
