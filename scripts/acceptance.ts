@@ -114,6 +114,28 @@ return type(plan) == "table" and plan.transition or tostring(plan)`);
     const closed = await lua(`local p = proposals.read(${quoted(proposal)}) return p == nil or p.outcome == "applied"`);
     check(closed.result === true, `${proposal}: closed`, closed.error ?? closed.raw);
 
+    // 10b. The agent reads the draft and proposes a change to it; applying edits it in place, no new draft.
+    const draftRead = await call("read-note", { filename: draft });
+    check(!draftRead.isError && /\nstatus: draft\n/.test(draftRead.data?.content ?? ""), `read-note ${draft}: the agent reads the draft`, draftRead.isError ? draftRead.text : first(draftRead.data?.content ?? ""));
+    if (draftRead.isError) return;
+    const draftEdit = { oldText: "A changed synthetic decision record", newText: "A twice changed synthetic decision record" };
+    const draftProposed = await call("propose-edit", { filename: draft, name: `Acceptance ${stamp} draft`, reason: "Acceptance test: change the draft.", expectedRevision: draftRead.data!.revision, edits: [draftEdit] });
+    check(!draftProposed.isError, `propose-edit ${draft}: change to the draft proposed`, draftProposed.text);
+    if (draftProposed.isError) return;
+    const draftProposal = pageOf(draftProposed);
+    try {
+      const draftApplied = await lua(`local ok, result = proposals.apply(${quoted(draftProposal)}, {unbound = true, versioning = true}) return {ok, tostring(result)}`);
+      check((draftApplied.result as unknown[] | undefined)?.[0] === true, "the person applies the change to the draft", draftApplied.error ?? draftApplied.raw);
+      const edited = await read(draft);
+      check(edited !== null && edited.includes(draftEdit.newText) && /\nversion: 2\n/.test(edited), `${draft}: edited in place`, first(edited ?? "missing"));
+      const drafts = await lua(`local n = 0 for _, p in ipairs(space.listPages()) do if p.name:find("^" .. ${quoted(draft.replace(/\/[^/]*$/, "/"))}, 1) then n = n + 1 end end return n`);
+      check(drafts.result === 1, "no new draft was started", drafts.error ?? drafts.raw);
+    } finally {
+      await lua(`if proposals.read(${quoted(draftProposal)}) ~= nil then space.deletePage(${quoted(draftProposal)}) end return true`);
+    }
+    // The draft is back to the one the second step expects.
+    await lua(`space.writePage(${quoted(draft)}, ${quoted(drafted ?? "")}) return true`);
+
     // 11. With the draft open, a second proposal is refused with a reason that names the draft.
     const second = await propose("second");
     check(!second.isError, `propose-edit ${VERSION_TARGET}: a second body change proposed`, second.text);
