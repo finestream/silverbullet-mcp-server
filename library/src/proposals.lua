@@ -465,9 +465,9 @@ function proposals.write(target, new, plan)
 		end
 		return true, draft ~= nil and tostring(draft) or nil
 	end
-	local called, answer = pcall(ITAM.newVersion, target, { text = new })
+	local called, answer, why = pcall(ITAM.newVersion, target, { text = new })
 	if not called then return false, "the new version could not be made: " .. tostring(answer) end
-	if answer == false then return false, "the new version could not be made" end
+	if answer == nil or answer == false then return false, why ~= nil and tostring(why) or "the new version could not be made" end
 	if type(answer) == "table" and answer.refuse ~= nil then return false, tostring(answer.refuse) end
 	return true
 end
@@ -967,6 +967,9 @@ function proposals.apply(name, options)
 	if result.edited then return false, "it has a working copy: accept or revert that first" end
 	if proposal.action == "edit" then
 		if result.plan and not result.plan.refuse and not options.versioning then
+			if result.plan.transition ~= nil then
+				return false, "it starts a draft of the next version: review it on its own"
+			end
 			return false, "it makes a new version of the page: review it on its own"
 		end
 		local written, why = proposals.write(proposal.target, result.new, result.plan)

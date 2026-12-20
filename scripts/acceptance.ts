@@ -50,18 +50,26 @@ async function main() {
   const draft = `${VERSION_TARGET.replace(/\/[^/]*$/, "").replace(/^Context\//, "")}/Drafts/${VERSION_TARGET.replace(/^.*\//, "")}`; // Decision/Drafts/Example decision
   const quoted = JSON.stringify;
   const lua = (script: string) => sb.lua(SB_PERSON_TOKEN, sbSpace, script);
-  // Seals the seeded decision as the person, runs the checks, then restores the seed (draft deleted, seal removed,
-  // decision rewritten from the seed), also when a check fails, so that the check can run again.
+  // Seals the seeded decision as the person, runs the checks, then restores the seed (draft deleted,
+  // decision rewritten from the seed; a seal matching the seed stays), also when a check fails, so that the check can run again.
   const versionCheck = async () => {
     const seedText = readFileSync(new URL(`../test-env/seed/personal/${VERSION_TARGET}.md`, import.meta.url), "utf8");
     try {
       await versionSteps(seedText);
     } finally {
       const restored = await lua(`if space.pageExists(${quoted(draft)}) then space.deletePage(${quoted(draft)}) end
-pcall(ITAM.unseal, ${quoted(VERSION_TARGET)})
 space.writePage(${quoted(VERSION_TARGET)}, ${quoted(seedText)})
-return not space.pageExists(${quoted(draft)})`);
-      check(restored.result === true, `${VERSION_TARGET}: restored from the seed, ${draft} deleted, seal removed`, restored.error ?? restored.raw);
+return {
+  draftGone = not space.pageExists(${quoted(draft)}),
+  textIsSeed = space.readPage(${quoted(VERSION_TARGET)}) == ${quoted(seedText)},
+  sealState = tostring(ITAM.sealState(${quoted(VERSION_TARGET)})),
+}`);
+      const r = (restored.result ?? {}) as { draftGone?: boolean; textIsSeed?: boolean; sealState?: string };
+      check(
+        r.draftGone === true && r.textIsSeed === true && (r.sealState === "sealed" || r.sealState === "unsealed"),
+        `${VERSION_TARGET}: restored from the seed: ${draft} gone, text equals the seed, seal sealed or unsealed (not changed)`,
+        restored.error ?? `draft gone: ${r.draftGone}; text equals seed: ${r.textIsSeed}; sealState: ${r.sealState}\n${restored.raw}`,
+      );
     }
   };
   const versionSteps = async (seedText: string) => {

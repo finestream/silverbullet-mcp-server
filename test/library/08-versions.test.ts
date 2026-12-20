@@ -160,7 +160,8 @@ for _, n in ipairs({"P/a versioning", "P/b plain"}) do expects[n] = proposals.bi
 return {proposals.applyMany({"P/a versioning", "P/b plain"}, expects)}`,
   );
   assert.equal(applied, 1);
-  assert.match(Object.values(failed).join(";"), /P\/a versioning .*new version/);
+  assert.match(Object.values(failed).join(";"), /P\/a versioning .*makes a new version of the page: review it on its own/);
+  assert.doesNotMatch(Object.values(failed).join(";"), /starts a draft/);
   assert.equal(await readPage("T/Plain"), "two\n");
   assert.equal(await readPage(DR), from);
   assert.equal(await isOpen("P/a versioning"), true);
@@ -194,6 +195,21 @@ return true`);
   assert.equal(ok, false);
   assert.equal(await readPage(DR), from);
   assert.equal(await isOpen("P/fails"), true);
+});
+
+test("version: newVersion answering nil and a reason at apply time refuses with it, nothing is written, the proposal stays open", async () => {
+  const from = fm(2), to = fm(3);
+  await writePage(DR, from);
+  await propose("P/nil", from, to);
+  await open("review:P/nil", ".proposals-header");
+  assert.match(await shown(".proposals-review"), /archives version 2/);
+  await lua(`ITAM.newVersion = function() return nil, "the archive page ${ARCHIVE(2)} exists with another text" end return true`);
+  const [ok, why] = await apply("P/nil", ", versioning = true");
+  assert.equal(ok, false);
+  assert.match(String(why), /exists with another text/);
+  assert.equal(await readPage(DR), from);
+  assert.equal(await readPage(ARCHIVE(2)), null);
+  assert.equal(await isOpen("P/nil"), true);
 });
 
 test("version: a proposal on an archived version is refused and nothing is written", async () => {
@@ -333,7 +349,8 @@ return {proposals.applyMany({"P/a draft", "P/b plain", "P/c refused"}, expects)}
   );
   assert.equal(applied, 1);
   const lines = Object.values(failed).join(";");
-  assert.match(lines, /P\/a draft .*new version/);
+  assert.match(lines, /P\/a draft .*starts a draft of the next version: review it on its own/);
+  assert.doesNotMatch(lines, /P\/a draft .*makes a new version/);
   assert.match(lines, /P\/c refused .*may not modify/);
   assert.equal(await readPage("T/Plain"), "two\n");
   assert.equal(await readPage(DR), sealed);
