@@ -62,7 +62,7 @@ beforeEach(async () => {
   await clean();
   await lua(`pcall(space.deletePage, ${luaString(DRAFT)}) return true`);
   // a page written just before may not be indexed yet, so clean() can miss it
-  await lua(`pcall(space.deletePage, ${luaString(ARCHIVE(1))}) pcall(space.deletePage, ${luaString(ARCHIVE(2))}) return true`);
+  await lua(`pcall(space.deletePage, ${luaString(ARCHIVE(1))}) pcall(space.deletePage, ${luaString(ARCHIVE(2))}) pcall(space.deletePage, ${luaString(ARCHIVE(3))}) return true`);
   await configure({ afterLast: "T/Done" });
   await lua(STAND_IN);
 });

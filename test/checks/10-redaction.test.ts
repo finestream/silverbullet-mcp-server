@@ -95,11 +95,14 @@ after(async () => {
  * in that window, so the entry must exist.
  */
 async function inventoryTellsReadFromPresented(refetch: boolean) {
-  // The theme's files were fetched when the fresh runtime applied it (before()).
-  const boot = await timing();
   assert.match(await inPage(`document.getElementById("custom-styles").innerHTML`), /<style>[^<]*SbmcpCheck/);
-  for (const [file, initiator] of [["extra.css", "css"], ["face.woff2", "css"], ["bg.png", "css"]]) {
-    assert.ok(boot.some(([f, i]) => f === file && i === initiator), `${file} as ${initiator}: ${JSON.stringify(boot)}`);
+  if (!refetch) {
+    // The theme's files were fetched when the fresh runtime applied it (before()); the window is cleared below,
+    // so only the first call still finds those entries.
+    const boot = await timing();
+    for (const [file, initiator] of [["extra.css", "css"], ["face.woff2", "css"], ["bg.png", "css"]]) {
+      assert.ok(boot.some(([f, i]) => f === file && i === initiator), `${file} as ${initiator}: ${JSON.stringify(boot)}`);
+    }
   }
   await show(BLANK);
   await inPage("performance.clearResourceTimings()");
