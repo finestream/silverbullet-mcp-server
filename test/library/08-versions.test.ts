@@ -285,7 +285,9 @@ test("workflow: the review shows label, versions, draft, question and the frontm
   await lua(WORKFLOW("plan"));
   await open("review:P/wf review", ".proposals-header");
   const text = await shown(".proposals-review");
-  assert.match(text, new RegExp(`Applying runs Modify: version 1 stays in force and a draft of version 2 \\(${DRAFT}\\) gets the proposed text\\. Start the draft\\?`));
+  assert.match(text, new RegExp(`Applying runs Modify: version 1 stays in force and a draft of version 2 \\(${DRAFT}\\) gets the proposed text\\.`));
+  assert.ok(text.includes(`Applying runs Modify: version 1 stays in force and a draft of version 2 (${DRAFT}) gets the proposed text.`));
+  assert.ok(!text.includes("Start the draft?"), "the plan's question is not in the review");
   assert.match(text, /status: draft/);
   await lua(WORKFLOW("nodraft"));
   await open("review:P/wf review", ".proposals-header");

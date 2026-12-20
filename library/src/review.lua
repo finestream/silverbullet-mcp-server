@@ -431,7 +431,6 @@ function proposals.reviewView(name)
 		local text = "Applying runs " .. tostring(plan.label or plan.transition) .. ": version " .. (plan.from ~= nil and tostring(plan.from) or "n")
 			.. " stays in force and a draft of version " .. (plan.to ~= nil and tostring(plan.to) or "n+1")
 			.. " (" .. (plan.draft ~= nil and tostring(plan.draft) or "a new draft") .. ") gets the proposed text."
-		if plan.question ~= nil then text = text .. " " .. tostring(plan.question) end
 		body.appendChild(proposals.notice(text, c.warning))
 	elseif result.plan then
 		local plan = result.plan

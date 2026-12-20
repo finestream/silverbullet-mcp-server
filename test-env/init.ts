@@ -48,6 +48,7 @@ Cloude       personal Agent/ZZ internal/Claude desktop/     rwdx
 @agents      personal CONFIG                                -
 @agents      personal Context/                              rx
 @agents      personal Context/06 Finance/                   -
+@agents      personal Decision/                             r
 @agents      personal Inbox/                                r
 @agents      personal index                                 rx
 @agents      personal Library/                              r
