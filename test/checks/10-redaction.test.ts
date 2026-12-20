@@ -113,10 +113,14 @@ async function inventoryTellsReadFromPresented(refetch: boolean) {
   }
   const entries = await timing();
   // A second showing may come from the browser's memory cache and leave no entry (see the [watch] test below).
+  // In the second call pic.png was loaded by the first test, so it may come from the memory cache; there the
+  // same rule as for bg.png applies.
   if (!refetch) assert.ok(entries.some(([f, i]) => f === "pic.png" && i === "img"), "the image as img");
+  const picEntry = entries.some(([f]) => f === "pic.png");
   const { loads } = await inspect();
   assert.ok(loads.files.includes(`${PAGE}.md`) && !loads.presented!.includes(`${PAGE}.md`), "the page is a read of the client, not presented");
-  assert.ok(loads.presented!.includes(`${DIR}/pic.png`), "the image is presented");
+  if (refetch) assert.equal(loads.presented!.includes(`${DIR}/pic.png`), picEntry, `the image is presented exactly when the window holds an entry for it (entry: ${picEntry})`);
+  else assert.ok(loads.presented!.includes(`${DIR}/pic.png`), "the image is presented");
   const bgEntry = entries.some(([f]) => f.split("?")[0] === "bg.png");
   if (refetch) assert.ok(bgEntry, "the forced fetch of the background left an entry");
   assert.equal(loads.presented!.includes(`${DIR}/bg.png`), bgEntry, `the theme's background is presented exactly when the window holds an entry for it (entry: ${bgEntry})`);
