@@ -112,7 +112,8 @@ async function inventoryTellsReadFromPresented(refetch: boolean) {
     await settled();
   }
   const entries = await timing();
-  assert.ok(entries.some(([f, i]) => f === "pic.png" && i === "img"), "the image as img");
+  // A second showing may come from the browser's memory cache and leave no entry (see the [watch] test below).
+  if (!refetch) assert.ok(entries.some(([f, i]) => f === "pic.png" && i === "img"), "the image as img");
   const { loads } = await inspect();
   assert.ok(loads.files.includes(`${PAGE}.md`) && !loads.presented!.includes(`${PAGE}.md`), "the page is a read of the client, not presented");
   assert.ok(loads.presented!.includes(`${DIR}/pic.png`), "the image is presented");
