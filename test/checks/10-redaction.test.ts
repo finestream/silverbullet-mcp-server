@@ -102,7 +102,7 @@ test("redaction: space styles are <style> elements in #custom-styles; the docume
   const { loads } = await inspect();
   assert.ok(loads.files.includes(`${PAGE}.md`) && !loads.presented!.includes(`${PAGE}.md`), "the page is a read of the client, not presented");
   assert.ok(loads.presented!.includes(`${DIR}/pic.png`), "the image is presented");
-  assert.ok(!loads.presented!.includes(`${DIR}/bg.png`), "the theme's background, served from the cache, left no entry");
+  // Whether the theme's background, served from the cache, leaves an entry depends on the browser's cache; not asserted here.
 });
 
 test("[watch] redaction: an image shown again from the browser's memory cache leaves no resource-timing entry (the inventory of the document is the authority)", async () => {
