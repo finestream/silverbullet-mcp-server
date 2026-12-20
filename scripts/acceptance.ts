@@ -58,10 +58,20 @@ async function main() {
       await versionSteps(seedText);
     } finally {
       const restored = await lua(`if space.pageExists(${quoted(draft)}) then space.deletePage(${quoted(draft)}) end
-pcall(ITAM.unseal, ${quoted(VERSION_TARGET)})
+local unsealed, unsealError = pcall(ITAM.unseal, ${quoted(VERSION_TARGET)})
 space.writePage(${quoted(VERSION_TARGET)}, ${quoted(seedText)})
-return not space.pageExists(${quoted(draft)})`);
-      check(restored.result === true, `${VERSION_TARGET}: restored from the seed, ${draft} deleted, seal removed`, restored.error ?? restored.raw);
+return {
+  draftGone = not space.pageExists(${quoted(draft)}),
+  textIsSeed = space.readPage(${quoted(VERSION_TARGET)}) == ${quoted(seedText)},
+  sealState = tostring(ITAM.sealState(${quoted(VERSION_TARGET)})),
+  unsealError = (not unsealed) and tostring(unsealError) or nil,
+}`);
+      const r = (restored.result ?? {}) as { draftGone?: boolean; textIsSeed?: boolean; sealState?: string; unsealError?: string };
+      check(
+        r.draftGone === true && r.textIsSeed === true && r.sealState !== "sealed",
+        `${VERSION_TARGET}: restored from the seed, ${draft} deleted, seal removed`,
+        restored.error ?? `draft gone: ${r.draftGone}; text equals seed: ${r.textIsSeed}; sealState: ${r.sealState}${r.unsealError ? `; unseal error: ${r.unsealError}` : ""}\n${restored.raw}`,
+      );
     }
   };
   const versionSteps = async (seedText: string) => {
