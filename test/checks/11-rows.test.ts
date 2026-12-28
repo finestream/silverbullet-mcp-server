@@ -17,6 +17,7 @@ import { compileAccessList, parseAccessList, rowRules } from "../../src/access.t
 const ROWS = ROW_FUNCTIONS.filter((f) => V3 || (f !== "libraryPages" && f !== "data"));
 const HIDDEN = "RowCheck/Hidden";
 const OPEN = "RowCheck/Open";
+const EMPTY = "RowCheck/Empty";
 const TARGET = "RowCheck/Target";
 const ANCHOR = "sbmcp_rowcheck";
 /** A data block, a row of index.data since 3.0. */
@@ -31,9 +32,9 @@ const INDEX_STATE = `(function()
   table.sort(mods)
   local rel = #query[[from r = index.relations() where r.page == "${HIDDEN}" and r.to == "${TARGET}"]] > 0 and #query[[from r = index.relations() where r.page == "${OPEN}"]] > 0
   local doc = #query[[from d = index.documents() where d.name == "RowCheck/data.csv"]] > 0
-  return {complete = rel and doc and #mods == 3, pages = mods, links = count(index.links()), items = count(index.items()), tasks = count(index.tasks()), relations = count(index.relations()), tags = count(index.tags()), aspiring = count(index.aspiringPages())}
+  return {complete = rel and doc and #mods == 4, pages = mods, links = count(index.links()), items = count(index.items()), tasks = count(index.tasks()), relations = count(index.relations()), tags = count(index.tags()), aspiring = count(index.aspiringPages())}
 end)()`;
-const files = [`${HIDDEN}.md`, `${OPEN}.md`, `${TARGET}.md`, "RowCheck/data.csv"];
+const files = [`${HIDDEN}.md`, `${OPEN}.md`, `${EMPTY}.md`, `${TARGET}.md`, "RowCheck/data.csv"];
 
 const lua = async (script: string) => {
   const r = await sb.lua(T.alice, S.gamma, script);
@@ -57,9 +58,10 @@ const shown = async (script: string) => {
 };
 
 before(async () => {
-  await sb.write(T.admin, S.gamma, `${HIDDEN}.md`, `---\ntags: rowcheck\n$ref: ${ANCHOR}\n---\n# Hidden heading\n\n* [ ] rowcheck task hidden [[${TARGET}]]\n* rowcheck item hidden #rowcheck\n\nMentions [[${TARGET}]] and [[RowCheck/Aspiring]] hidden. #rowcheck\n\n| a | b |\n|---|---|\n| rowcheck | 1 |\n\n* rowcheck forged item hidden [page: ${OPEN}]\n* [ ] rowcheck forged page hidden [tag: page] [name: ${OPEN}]\n${DATA}`);
+  await sb.write(T.admin, S.gamma, `${HIDDEN}.md`, `---\ntags: rowcheck\nsupersedes:\n$ref: ${ANCHOR}\n---\n# Hidden heading\n\n* [ ] rowcheck task hidden [[${TARGET}]]\n* rowcheck item hidden #rowcheck\n\nMentions [[${TARGET}]] and [[RowCheck/Aspiring]] hidden. #rowcheck\n\n| a | b |\n|---|---|\n| rowcheck | 1 |\n\n* rowcheck forged item hidden [page: ${OPEN}]\n* [ ] rowcheck forged page hidden [tag: page] [name: ${OPEN}]\n${DATA}`);
   await sb.write(T.admin, S.gamma, `${OPEN}.md`, `* [ ] rowcheck task open\n\nMentions [[${TARGET}]] openly.\n`);
-  await sb.write(T.admin, S.gamma, `${TARGET}.md`, `Target.\n\n\${template.each(query[[from t = index.tasks() where string.find(t.name, "rowcheck", 1, true) ~= nil]], templates.taskItem)}\n`);
+  await sb.write(T.admin, S.gamma, `${EMPTY}.md`, `---\nsupersedes:\nnested:\n  inner:\n---\nEmpty key.\n`);
+  await sb.write(T.admin, S.gamma, `${TARGET}.md`, `Target.\n\npages: \${table.concat(query[[from p = index.tag("page") where string.startsWith(p.name, "RowCheck/") select p.name]], ",")}\n\n\${template.each(query[[from t = index.tasks() where string.find(t.name, "rowcheck", 1, true) ~= nil]], templates.taskItem)}\n`);
   await sb.write(T.admin, S.gamma, "RowCheck/data.csv", "a,b\n1,2\n");
   // Written through the file API: the runtime's client learns about them when it syncs, and indexes
   // a page in steps, more than once when the listing sees its modified time differ from the write's.
@@ -141,7 +143,7 @@ local function differing(a, b)
   if type(b) ~= "table" then return {"(no stored object)"} end
   local out = {}
   for k, v in pairs(a) do if not sbmcp_same(v, b[k]) then out[#out + 1] = tostring(k) end end
-  for k, _ in pairs(b) do if a[k] == nil then out[#out + 1] = tostring(k) end end
+  for k, _ in pairs(b) do if a[k] == nil and b[k] ~= nil then out[#out + 1] = tostring(k) end end
   table.sort(out)
   return out
 end
@@ -175,9 +177,29 @@ return out`)) as Record<string, { n: number; mine: number; bad: Array<{ ref: str
   for (const f of ["pages", "items", "tasks", "links", "relations", "documents", "tag(task)", "objects(task)"]) assert.ok(r[f].mine > 0, `index.${f}: rows of the check's pages were compared`);
 });
 
+test("rows: an empty key (null) counts as a missing key, at the top level and in a nested value; a key with a value on one side only still differs", async () => {
+  const r = (await lua(`${ROW_FILTER}
+local function obj(src) return js.window.eval("(" .. src .. ")") end
+return {
+  top = sbmcp_same(obj("{a: 1, b: null}"), obj("{a: 1, b: null}")),
+  topMissing = sbmcp_same(obj("{a: 1, b: null}"), {a = 1}),
+  topMissingRev = sbmcp_same({a = 1}, obj("{a: 1, b: null}")),
+  nested = sbmcp_same(obj("{a: {b: null, c: 2}}"), obj("{a: {b: null, c: 2}}")),
+  nestedMissing = sbmcp_same(obj("{a: {b: null, c: 2}}"), obj("{a: {c: 2}}")),
+  forgedA = sbmcp_same(obj("{a: 1, b: null}"), obj("{a: 1, b: 2}")),
+  forgedB = sbmcp_same(obj("{a: 1, b: 2}"), obj("{a: 1, b: null}")),
+  forgedNested = sbmcp_same(obj("{a: {b: null}}"), obj("{a: {b: 2}}")),
+  forgedOnlyB = sbmcp_same({a = 1}, {a = 1, b = 2}),
+}`)) as Record<string, boolean>;
+  for (const k of ["top", "topMissing", "topMissingRev", "nested", "nestedMissing"]) assert.equal(r[k], true, k);
+  for (const k of ["forgedA", "forgedB", "forgedNested", "forgedOnlyB"]) assert.equal(r[k], false, k);
+});
+
 test("rows: the server's filter hides the denied page in the expansion, and in the editor's query and Linked Mentions; the allowed page shows; nothing is hidden without it", async () => {
   const md = (await lua(renderScript(S.gamma, TARGET, RULES))) as { markdown: string };
   assert.match(md.markdown, /rowcheck task open/, "the allowed page's task (positive control)");
+  assert.match(md.markdown, /pages: [^\n]*RowCheck\/Empty/, `a page with an empty frontmatter key is listed: ${md.markdown}`);
+  assert.doesNotMatch(md.markdown, /pages: [^\n]*RowCheck\/Hidden/, "the denied page, which also has an empty key, stays hidden");
   assert.doesNotMatch(md.markdown, /hidden/, md.markdown);
   try {
     const filtered = await shown(navigateScript(S.gamma, TARGET, RULES));

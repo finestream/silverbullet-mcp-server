@@ -653,7 +653,7 @@ local function sbmcp_same(a, b)
     if not sbmcp_same(v, b[k]) then return false end
   end
   for k, _ in pairs(b) do
-    if a[k] == nil then return false end
+    if a[k] == nil and b[k] ~= nil then return false end
   end
   return true
 end
